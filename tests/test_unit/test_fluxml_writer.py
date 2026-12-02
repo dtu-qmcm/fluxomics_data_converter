@@ -619,3 +619,62 @@ class TestX3cflux:
         x3cflux.create_simulator_from_data(
             data.network_data, data.configurations[0]
         )
+
+
+class TestWrongAnswerFixes:
+    """Writer outputs that used to change the problem silently."""
+
+    def test_pool_sizes_are_poolsizevalue(self, tmp_path):
+        original = parse_fluxml_file(str(EC_BENCHMARK))
+        out = tmp_path / "ec.fml"
+        write_fluxml(original, str(out), natural_abundance=True)
+        text = out.read_text()
+        assert "<poolsizevalue" in text and "<poolvalue" not in text
+        back = parse_fluxml_file(str(out))
+        sizes = {
+            v.metabolite: v.value
+            for v in back.experiments[
+                0
+            ].simulation.variables.metabolitesize_values
+        }
+        assert sizes["AKG"] == pytest.approx(8.41e-5)
+
+    def test_balanced_pool_gets_no_drain(self, tmp_path):
+        # EC3 is produced by the reversible R15 and R16 only; their
+        # backward directions consume it, as 13CFLUX's EC.fml assumes
+        original = parse_fluxml_file(str(EC_BENCHMARK))
+        out = tmp_path / "ec.fml"
+        write_fluxml(original, str(out), natural_abundance=True)
+        ids = parse_fluxml_file(str(out)).model.reactions.ids
+        assert "EC3_out" not in ids and "EC2_out" not in ids
+
+    def test_datum_weight_comes_from_the_mass_index_only(self, tmp_path):
+        model = parse_freeflux(str(FREEFLUX_TOY))
+        out = tmp_path / "toy.fml"
+        write_fluxml(model, str(out))
+        weights = {
+            d.get("weight")
+            for d in __import__("xml.etree.ElementTree")
+            .etree.ElementTree.parse(out)
+            .iter("{http://www.13cflux.net/fluxml}datum")
+        }
+        weights.discard(None)
+        assert weights and all(w.isdigit() for w in weights)
+
+    def test_non_unit_coefficients_are_refused(self, tmp_path):
+        model = parse_freeflux(str(FREEFLUX_TOY))
+        rxn = model.model.reactions[0]
+        stoich = {m: -2.5 for m in rxn.reactants}
+        stoich.update({m: 1.0 for m in rxn.products})
+        reactions = [rxn.with_stoichiometry(stoich)] + list(
+            model.model.reactions
+        )[1:]
+        model = model.model_copy(
+            update={
+                "model": model.model.model_copy(
+                    update={"reactions": type(model.model.reactions)(reactions)}
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="no stoichiometric coefficients"):
+            write_fluxml(model, str(tmp_path / "toy.fml"))

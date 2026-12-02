@@ -21,8 +21,12 @@ What is compared, after normalisation
     tuples, with the summed variant weight (absent weights read as
     uniform). Variant names and duplicate variants do not matter.
 ``tracer``
-    Per experiment and input metabolite: labeling pattern -> fraction and
-    purity.
+    Per experiment and input metabolite: the isotopomer mixture fed to the
+    network, read the way 13CFLUX reads ``purity`` (labelled positions
+    enriched to the purity, unlabelled ones at natural abundance; no
+    purity means the ideal isotopomer). A mixture written out isotopomer
+    by isotopomer, as influx_si needs it, therefore equals the label with
+    purity it came from.
 ``constraint``
     Per experiment, the effective constraint set (network-level plus
     experiment-level), each written in a canonical form: ``a <= b`` becomes
@@ -299,21 +303,33 @@ class _View:
 
     def tracers(
         self, exp: LabelingExperiments
-    ) -> Dict[str, List[Tuple[str, Optional[float], Optional[float]]]]:
+    ) -> Dict[str, List[Tuple[str, Optional[float]]]]:
         """Return the tracer composition per input metabolite.
 
+        A label's purity is folded into the isotopomer mixture it stands
+        for (:meth:`Tracers.isotopomer_fractions`), so ``111`` at purity
+        0.99 equals the expanded mixture a format without purity writes.
+        An input without labels on a pool without tracked atoms says
+        nothing about labelling and is skipped.
+
         Returns:
-            Metabolite to sorted ``(pattern, fraction, purity)`` triples.
+            Metabolite to sorted ``(pattern, fraction)`` pairs (fraction
+            ``None`` for a label given only as an expression).
         """
-        result: Dict[str, List[Tuple[str, Any, Any]]] = defaultdict(list)
+        result: Dict[str, List[Tuple[str, Any]]] = defaultdict(list)
         for tracer in exp.tracers:
-            entries = result[self.rename(tracer.metabolite)]
-            for label in tracer.labels:
-                entries.append(
-                    (label.labeled_pattern, label.fraction, label.purity)
-                )
+            met = self.rename(tracer.metabolite)
+            if not tracer.labels and not self.atoms.get(met):
+                continue
+            entries = result[met]
+            entries.extend(tracer.isotopomer_fractions().items())
+            entries.extend(
+                (label.labeled_pattern, None)
+                for label in tracer.labels
+                if label.fraction is None
+            )
         return {
-            k: sorted(v, key=lambda e: (e[0], e[1] or 0.0, e[2] or 0.0))
+            k: sorted(v, key=lambda e: (e[0], e[1] or 0.0))
             for k, v in result.items()
         }
 
@@ -489,9 +505,14 @@ def _sympify(text: str, rename):
         return name
 
     try:
-        return sp.sympify(_IDENT_RE.sub(placeholder, text), locals=symbols)
+        expr = sp.sympify(_IDENT_RE.sub(placeholder, text), locals=symbols)
     except (sp.SympifyError, SyntaxError, TypeError, ValueError):
         return None
+    # "150" and "150.0" are the same bound; keep unit coefficients exact
+    # so "R1 - R2" still prints that way
+    return expr.xreplace(
+        {n: sp.Float(n) for n in expr.atoms(sp.Number) if abs(n) != 1}
+    )
 
 
 def _rename_tokens(text: str, rename) -> str:
@@ -652,8 +673,8 @@ class _Differ:
                 continue
             la, lb = a[met], b[met]
             same = len(la) == len(lb) and all(
-                pa == pb and self.close(fa, fb) and self.close(ua, ub)
-                for (pa, fa, ua), (pb, fb, ub) in zip(la, lb)
+                pa == pb and self.close(fa, fb)
+                for (pa, fa), (pb, fb) in zip(la, lb)
             )
             if not same:
                 self.add(
@@ -762,17 +783,17 @@ def _format_stoich(stoich: Dict[str, float]) -> str:
     return "{" + body + "}"
 
 
-def _format_labels(labels: List[Tuple[str, Any, Any]]) -> str:
+def _format_labels(labels: List[Tuple[str, Any]]) -> str:
     """Describe a tracer composition.
 
     Returns:
-        ``"100000:0.75(p=1)"`` items joined by commas.
+        ``"100000:0.75"`` items joined by commas.
     """
     if not labels:
         return "no labels"
     return ", ".join(
-        f"{pattern}:{fraction}(p={purity})"
-        for pattern, fraction, purity in labels
+        f"{pattern}:{fraction:g}" if fraction is not None else f"{pattern}:expr"
+        for pattern, fraction in labels
     )
 
 

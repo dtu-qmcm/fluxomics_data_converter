@@ -18,6 +18,15 @@ from ..model.atom_mapping import AtomTransition
 from ..experiment.measurement import Datum
 
 
+def _number(value: float) -> str:
+    """Write a coefficient as a plain decimal (FreeFlux reads no exponents).
+
+    Returns:
+        The number without trailing zeros, e.g. ``"0.488"`` or ``"2"``.
+    """
+    return f"{value:.10f}".rstrip("0").rstrip(".")
+
+
 class FreefluxWriter:
     """Serialiser for Freeflux tabular format files (TSV).
 
@@ -113,12 +122,8 @@ class FreefluxWriter:
 
         for rxn in model.model.reactions:
             am = model.model.atom_mappings.get(rxn.id)
-            if am is not None:
-                reactants_str = self._format_side_from_mapping(am, "reactants")
-                products_str = self._format_side_from_mapping(am, "products")
-            else:
-                reactants_str = "+".join(rxn.reactants)
-                products_str = "+".join(rxn.products) if rxn.products else ""
+            reactants_str = self._format_side(rxn, am, "reactants")
+            products_str = self._format_side(rxn, am, "products")
 
             rev = 1 if rxn.reversibility else 0
             lines.append(f"{rxn.id}\t{reactants_str}\t{products_str}\t{rev}")
@@ -126,8 +131,45 @@ class FreefluxWriter:
         filepath = output_dir / "reactions.tsv"
         filepath.write_text("\n".join(lines) + "\n")
 
-    def _format_side_from_mapping(self, am: AtomTransition, side: str) -> str:
-        """Format a reaction side from atom transition notation.
+    def _format_side(self, rxn, am: Optional[AtomTransition], side: str) -> str:
+        """Format one side of a reaction as FreeFlux ``reactions.tsv`` text.
+
+        Every compound of the side is written, in order, with the atoms the
+        atom mapping gives it (compounds without atoms, such as cofactors,
+        are written bare).  A stoichiometric coefficient other than 1 is
+        written directly before the id (``0.488Ala``), which is how FreeFlux
+        reads it.
+
+        Returns:
+            The side, compounds joined by ``+``.
+        """
+        compounds = rxn.reactants if side == "reactants" else rxn.products
+        other = rxn.products if side == "reactants" else rxn.reactants
+        sign = -1.0 if side == "reactants" else 1.0
+        atoms = self._side_atoms(am, side) if am is not None else []
+        stoichiometry = rxn.stoichiometry_dict or {}
+        parts = []
+        for cpd in compounds:
+            text = cpd
+            coefficient = stoichiometry.get(cpd)
+            if coefficient is not None and cpd not in other:
+                per_occurrence = sign * coefficient / compounds.count(cpd)
+                if per_occurrence != 1.0:
+                    text = f"{_number(per_occurrence)}{cpd}"
+            index = next(
+                (i for i, (atom_cpd, _) in enumerate(atoms) if atom_cpd == cpd),
+                None,
+            )
+            if index is not None:
+                text += f"({atoms.pop(index)[1]})"
+            parts.append(text)
+        parts += [f"{cpd}({letters})" for cpd, letters in atoms]
+        return "+".join(parts)
+
+    def _side_atoms(
+        self, am: AtomTransition, side: str
+    ) -> List[Tuple[str, str]]:
+        """Read one side's compound atoms from the atom transition.
 
         Uses the letter notation directly from the mapping to preserve
         compound multiplicity (e.g., G3P(bdf)+G3P(cea) not
@@ -142,7 +184,8 @@ class FreefluxWriter:
           using comma-separated atom strings
 
         Returns:
-            Formatted reaction side string with compound(atom) notation.
+            ``(compound, atoms)`` pairs in order; *atoms* holds
+            comma-separated alternatives for a symmetric compound.
         """
         import re
 
@@ -167,7 +210,7 @@ class FreefluxWriter:
                 all_parsed.append(entries)
 
         if not all_parsed:
-            return ""
+            return []
 
         n_positions = len(all_parsed[0])
 
@@ -178,25 +221,18 @@ class FreefluxWriter:
                 atom_variants = list(
                     dict.fromkeys(p[pos][1] for p in all_parsed)
                 )
-                if len(atom_variants) == 1:
-                    result.append(f"{cpd}({atom_variants[0]})")
-                else:
-                    result.append(f"{cpd}({','.join(atom_variants)})")
-            return "+".join(result)
+                result.append((cpd, ",".join(atom_variants)))
+            return result
         else:
             compound_atoms: Dict[str, List[str]] = defaultdict(list)
             for parsed in all_parsed:
                 for cpd, atoms in parsed:
                     compound_atoms[cpd].append(atoms)
 
-            parts = []
-            for cpd, atom_strs in compound_atoms.items():
-                unique_variants = list(dict.fromkeys(atom_strs))
-                if len(unique_variants) == 1:
-                    parts.append(f"{cpd}({unique_variants[0]})")
-                else:
-                    parts.append(f"{cpd}({','.join(unique_variants)})")
-            return "+".join(parts)
+            return [
+                (cpd, ",".join(dict.fromkeys(atom_strs)))
+                for cpd, atom_strs in compound_atoms.items()
+            ]
 
     def _write_fluxes(
         self,
@@ -356,7 +392,7 @@ class FreefluxWriter:
                 if d.id.startswith(fragment_id + ":") or d.id == fragment_id
             ]
             steady_data = [d for d in group_data if d.time is None]
-            steady_data.sort(key=lambda d: (d.pos if d.pos is not None else 0))
+            steady_data.sort(key=lambda d: d.pos if d.pos is not None else 0)
 
             if not steady_data:
                 continue

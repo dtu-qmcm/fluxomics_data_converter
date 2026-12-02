@@ -12,6 +12,7 @@ Each model consists of multiple files with a shared basename:
 """
 
 import re
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from collections import defaultdict
@@ -52,6 +53,7 @@ from ..output.simulation import (
     FluxValue,
     MetaboliteSizeValue,
 )
+from ._linear import formula_text, relation_terms
 
 
 class MTFParser:
@@ -102,6 +104,9 @@ class MTFParser:
         self._atom_mappings: Dict[str, AtomTransition] = {}
         # Track reactions with <->> arrow (reversible but net flux >= 0)
         self._net_positive_reactions: List[str] = []
+        # Twin reaction id -> (merged reaction id, flux share); see
+        # _merge_twins
+        self._twin_share: Dict[str, Tuple[str, float]] = {}
 
     def parse(self, base_path: str) -> FluxomicsData:
         """Parse MTF files and return a FluxomicsData.
@@ -128,8 +133,10 @@ class MTFParser:
         if not netw_path.exists():
             raise FileNotFoundError(f"Network file not found: {netw_path}")
 
-        # Parse network file (required)
+        # Parse network file (required); the constraints say which
+        # reactions are twins of one symmetric reaction
         self._parse_network(netw_path)
+        constraints = self._parse_constraints(base_path)
 
         # Build Model from parsed network
         model = MetabolicNetworkModel(
@@ -139,9 +146,11 @@ class MTFParser:
         )
 
         # Parse optional files
-        constraints = self._parse_constraints(base_path)
         tracers = self._parse_label_input(base_path)
         measurement = self._parse_measurements(base_path)
+        constraints, measurement = self._inline_measured_fluxes(
+            constraints, measurement
+        )
         simulation = self._parse_variables(base_path)
 
         # Create experiment if we have any experimental data
@@ -183,6 +192,7 @@ class MTFParser:
         self._reactions = {}
         self._atom_mappings = {}
         self._net_positive_reactions = []
+        self._twin_share = {}
 
         with open(filepath, "r", encoding="utf-8") as f:
             for line in f:
@@ -238,8 +248,12 @@ class MTFParser:
             self._net_positive_reactions.append(rxn_id)
 
         # Parse reactants and products with atom transitions
-        reactants, reactant_atoms = self._parse_compounds(reactants_str)
-        products, product_atoms = self._parse_compounds(products_str)
+        reactants, reactant_atoms, reactant_coeffs = self._parse_compounds(
+            reactants_str
+        )
+        products, product_atoms, product_coeffs = self._parse_compounds(
+            products_str
+        )
 
         # Create metabolites if not already defined
         for cpd_id in reactants + products:
@@ -253,6 +267,13 @@ class MTFParser:
             products=products,
             reversibility=reversible,
         )
+        if any(c != 1.0 for c in reactant_coeffs + product_coeffs):
+            stoichiometry: Dict[str, float] = defaultdict(float)
+            for cpd_id, coefficient in zip(reactants, reactant_coeffs):
+                stoichiometry[cpd_id] -= coefficient
+            for cpd_id, coefficient in zip(products, product_coeffs):
+                stoichiometry[cpd_id] += coefficient
+            reaction = reaction.with_stoichiometry(dict(stoichiometry))
 
         # Create atom transition if atoms are specified
         atom_mapping = None
@@ -265,17 +286,23 @@ class MTFParser:
 
     def _parse_compounds(
         self, compounds_str: str
-    ) -> Tuple[List[str], List[Tuple[str, str]]]:
+    ) -> Tuple[List[str], List[Tuple[str, str]], List[float]]:
         """Parse compounds string with optional atom transitions.
+
+        A stoichiometric coefficient precedes the id, separated by ``*`` or
+        a space (``3*ATP ()``, ``3.0 ATP``); influx_si allows it only on
+        metabolites without label atoms.
 
         Args:
             compounds_str: String like "A (abc) + B (def)"
 
         Returns:
-            Tuple of (compound_ids, [(compound_id, atoms), ...])
+            Tuple of (compound_ids, [(compound_id, atoms), ...],
+            coefficients), the coefficients aligned with the ids.
         """
         compound_ids = []
         compound_atoms = []
+        coefficients = []
 
         # Split by + and parse each compound
         parts = compounds_str.split("+")
@@ -283,18 +310,22 @@ class MTFParser:
         for part in parts:
             part = part.strip()
 
-            # Match compound with optional atom transition:
-            # "Compound(atoms)" or "Compound (atoms)"
-            match = re.match(r"^(\S+?)(?:\s*\(([^)]+)\))?$", part)
+            # Match compound with optional coefficient and atom transition:
+            # "Compound(atoms)", "Compound (atoms)", "3*Compound ()"
+            match = re.match(
+                r"^(?:(\d+\.?\d*|\.\d+)\s*[*\s]\s*)?(\S+?)(?:\s*\(([^)]*)\))?$",
+                part,
+            )
             if match:
-                cpd_id = match.group(1)
-                atoms = match.group(2) or ""
+                cpd_id = match.group(2)
+                atoms = match.group(3) or ""
 
                 compound_ids.append(cpd_id)
+                coefficients.append(float(match.group(1) or 1.0))
                 if atoms:
                     compound_atoms.append((cpd_id, atoms))
 
-        return compound_ids, compound_atoms
+        return compound_ids, compound_atoms, coefficients
 
     def _create_atom_mapping(
         self,
@@ -351,19 +382,9 @@ class MTFParser:
         cnstr_path = base_path.with_suffix(".cnstr")
         if cnstr_path.exists():
             try:
-                df = pd.read_csv(
+                df = _read_table(
                     cnstr_path,
-                    sep="\t",
-                    comment="#",
-                    header=0,
-                    names=[
-                        "Id",
-                        "Comment",
-                        "Kind",
-                        "Formula",
-                        "Operator",
-                        "Value",
-                    ],
+                    ["Id", "Comment", "Kind", "Formula", "Operator", "Value"],
                 )
 
                 for _, row in df.iterrows():
@@ -405,6 +426,10 @@ class MTFParser:
             )
             net_formulas.append(constraint)
 
+        net_formulas, xch_formulas = self._merge_twins(
+            net_formulas, xch_formulas
+        )
+
         if not net_formulas and not xch_formulas:
             return None
 
@@ -414,6 +439,229 @@ class MTFParser:
             if xch_formulas
             else None,
         )
+
+    def _twin_groups(
+        self,
+        net_formulas: List[ConstraintFormula],
+        xch_formulas: List[ConstraintFormula],
+    ) -> Dict[str, List[str]]:
+        """Find twin reactions that together are one symmetric reaction.
+
+        influx_si writes a reaction with a symmetric molecule as twins: one
+        reaction per orientation (``R_1``/``R_2``, or ``v24_a``/``v24_b``,
+        or the converter's ``R24___1``/``R24___2``), each with the same
+        metabolites and reversibility and one atom map, tied by NET (and,
+        if reversible, XCH) equalities ``R_1 - R_2 == 0``.
+
+        Returns:
+            Merged reaction id to its twin ids, in order.
+        """
+        equal: Dict[str, set] = {"NET": set(), "XCH": set()}
+        for kind, formulas in (("NET", net_formulas), ("XCH", xch_formulas)):
+            for formula in formulas:
+                terms = relation_terms(formula.expression)
+                if not terms or terms[1] != "==" or len(terms[0]) != 2:
+                    continue
+                (a, ca), (b, cb) = terms[0].items()
+                if "" not in (a, b) and abs(ca + cb) < 1e-12:
+                    equal[kind].add(frozenset((a, b)))
+
+        candidates: Dict[Tuple[str, str], List[Tuple[str, str]]] = defaultdict(
+            list
+        )
+        for rxn_id in self._reactions:
+            match = re.fullmatch(r"(.+?)(___|_)(\d+|[a-z])", rxn_id)
+            if match:
+                base, sep, suffix = match.groups()
+                candidates[(base, sep)].append((suffix, rxn_id))
+
+        groups: Dict[str, List[str]] = {}
+        for (base, _), members in candidates.items():
+            if len(members) < 2 or base in self._reactions or base in groups:
+                continue
+            members.sort(key=lambda m: (len(m[0]), m[0]))
+            twins = [rxn_id for _, rxn_id in members]
+            reactions = [self._reactions[t] for t in twins]
+            first = reactions[0]
+            same_shape = all(
+                r.reversibility == first.reversibility
+                and sorted(r.reactants) == sorted(first.reactants)
+                and sorted(r.products) == sorted(first.products)
+                and r.stoichiometry_dict == first.stoichiometry_dict
+                and len(getattr(self._atom_mappings.get(r.id), "maps", {})) == 1
+                for r in reactions
+            )
+            kinds = ("NET", "XCH") if first.reversibility else ("NET",)
+            if same_shape and all(
+                _connected(twins, equal[kind]) for kind in kinds
+            ):
+                groups[base] = twins
+        return groups
+
+    def _merge_twins(
+        self,
+        net_formulas: List[ConstraintFormula],
+        xch_formulas: List[ConstraintFormula],
+    ) -> Tuple[List[ConstraintFormula], List[ConstraintFormula]]:
+        """Merge twin reactions into one reaction with alternative maps.
+
+        Each group from :meth:`_twin_groups` becomes one reaction (named
+        without the twin suffix) whose atom maps are the twins' maps with
+        equal weights, and whose flux is the twins' sum.  The equalities
+        tying the twins are dropped; other constraints are rewritten with
+        ``R_k = R / n``, which holds under those equalities.  Flux
+        measurements and values of a twin are scaled the same way when the
+        ``.mflux`` and ``.tvar`` files are read.
+
+        Returns:
+            The NET and XCH constraints, rewritten.
+        """
+        groups = self._twin_groups(net_formulas, xch_formulas)
+        if not groups:
+            return net_formulas, xch_formulas
+        for base, twins in groups.items():
+            for twin in twins:
+                self._twin_share[twin] = (base, 1.0 / len(twins))
+
+        reactions: Dict[str, Reaction] = {}
+        for rxn_id, reaction in self._reactions.items():
+            if rxn_id not in self._twin_share:
+                reactions[rxn_id] = reaction
+                continue
+            base = self._twin_share[rxn_id][0]
+            if base in reactions:
+                continue
+            twins = groups[base]
+            reactions[base] = Reaction(
+                id=base,
+                reactants=reaction.reactants,
+                products=reaction.products,
+                reversibility=reaction.reversibility,
+                atom_transition_ids=list(twins),
+            )
+            self._atom_mappings[base] = AtomTransition(
+                reaction_id=base,
+                reactants=reaction.reactants,
+                products=reaction.products,
+                maps={
+                    twin: next(iter(self._atom_mappings[twin].maps.values()))
+                    for twin in twins
+                },
+                weights={twin: 1.0 / len(twins) for twin in twins},
+            )
+        for twin in self._twin_share:
+            self._atom_mappings.pop(twin, None)
+        self._reactions = reactions
+
+        def untwin(
+            formulas: List[ConstraintFormula],
+        ) -> List[ConstraintFormula]:
+            kept = []
+            for formula in formulas:
+                terms = relation_terms(formula.expression)
+                if terms is None or not set(terms[0]) & set(self._twin_share):
+                    kept.append(formula)
+                    continue
+                coefficients, op = terms
+                bases = {self._twin_share.get(n, (n,))[0] for n in coefficients}
+                if (
+                    op == "=="
+                    and len(coefficients) == 2
+                    and set(coefficients) <= set(self._twin_share)
+                    and len(bases) == 1
+                ):
+                    continue  # ties two twins together
+                merged: Dict[str, float] = {}
+                for name, coefficient in coefficients.items():
+                    target, share = self._twin_share.get(name, (name, 1.0))
+                    merged[target] = (
+                        merged.get(target, 0.0) + coefficient * share
+                    )
+                lhs, value = formula_text(merged)
+                expression = f"{lhs} {'=' if op == '==' else op} {value}"
+                kept.append(
+                    ConstraintFormula(name=formula.name, expression=expression)
+                )
+            return kept
+
+        return untwin(net_formulas), untwin(xch_formulas)
+
+    def _inline_measured_fluxes(
+        self,
+        constraints: Optional[Constraints],
+        measurement: Optional[Measurement],
+    ) -> Tuple[Optional[Constraints], Optional[Measurement]]:
+        """Read a flux that one NET equality defines as the formula it is.
+
+        ``.mflux`` names one flux, so a measurement of ``R63 - R63b`` is
+        written as a measured flux ``fp_1`` that ``.cnstr`` defines by
+        ``fp_1 - R63 + R63b == 0``.  When a measured flux is no reaction and
+        exactly one NET equality, over reactions otherwise, mentions it,
+        the measurement becomes that formula and the equality is dropped.
+
+        Returns:
+            The constraints and the measurement, rewritten.
+        """
+        if not (
+            constraints
+            and constraints.net
+            and measurement
+            and measurement.model.flux_measurement
+        ):
+            return constraints, measurement
+        formulas = list(constraints.net.formulas)
+        terms = [relation_terms(f.expression) for f in formulas]
+        dropped = set()
+        net_fluxes = []
+        for net_flux in measurement.model.flux_measurement.net_fluxes:
+            name = net_flux.expression.textual if net_flux.expression else ""
+            defining = [
+                i
+                for i, t in enumerate(terms)
+                if t and t[1] == "==" and name in t[0]
+            ]
+            if name in self._reactions or len(defining) != 1:
+                net_fluxes.append(net_flux)
+                continue
+            coefficients = terms[defining[0]][0]
+            scale = coefficients[name]
+            formula = {
+                flux: -coefficient / scale
+                for flux, coefficient in coefficients.items()
+                if flux != name
+            }
+            if not formula or not set(formula) <= set(self._reactions):
+                net_fluxes.append(net_flux)
+                continue
+            dropped.add(defining[0])
+            net_fluxes.append(
+                net_flux.model_copy(
+                    update={
+                        "expression": TextualOrMath(
+                            textual=formula_text(formula)[0]
+                        )
+                    }
+                )
+            )
+        if not dropped:
+            return constraints, measurement
+        kept = [f for i, f in enumerate(formulas) if i not in dropped]
+        constraints = constraints.model_copy(
+            update={"net": NetConstraints(formulas=kept) if kept else None}
+        )
+        flux_measurement = measurement.model.flux_measurement.model_copy(
+            update={"net_fluxes": net_fluxes}
+        )
+        measurement = measurement.model_copy(
+            update={
+                "model": measurement.model.model_copy(
+                    update={"flux_measurement": flux_measurement}
+                )
+            }
+        )
+        if not constraints.net and not constraints.xch:
+            constraints = None
+        return constraints, measurement
 
     def _parse_label_input(self, base_path: Path) -> Optional[List[Tracers]]:
         r"""Parse .linp file containing tracer specifications.
@@ -437,12 +685,10 @@ class MTFParser:
         try:
             # Force Isotopomer to be read as string to preserve
             # leading zeros (e.g., "000000")
-            df = pd.read_csv(
+            df = _read_table(
                 linp_path,
-                sep="\t",
-                comment="#",
-                header=0,
-                names=["Id", "Comment", "Metabolite", "Isotopomer", "Value"],
+                ["Id", "Comment", "Metabolite", "Isotopomer", "Value"],
+                aliases={"Specie": "Metabolite"},
                 dtype={"Isotopomer": str},
             )
 
@@ -727,12 +973,8 @@ class MTFParser:
         data: List[Datum] = []
 
         try:
-            df = pd.read_csv(
-                mflux_path,
-                sep="\t",
-                comment="#",
-                header=0,
-                names=["Id", "Comment", "Flux", "Value", "SD"],
+            df = _read_table(
+                mflux_path, ["Id", "Comment", "Flux", "Value", "SD"]
             )
 
             for _, row in df.iterrows():
@@ -742,6 +984,12 @@ class MTFParser:
 
                 if not flux_id or pd.isna(flux_id):
                     continue
+
+                # A twin's measurement is its share of the merged reaction
+                if flux_id in self._twin_share:
+                    flux_id, share = self._twin_share[flux_id]
+                    value = value / share if not pd.isna(value) else value
+                    sd = sd / share if not pd.isna(sd) else sd
 
                 # Create net flux measurement
                 # ErrorModel uses an expression to define the error
@@ -861,15 +1109,12 @@ class MTFParser:
             return None
 
         flux_values: List[FluxValue] = []
+        unknown: List[str] = []
         metab_values: List[MetaboliteSizeValue] = []
 
         try:
-            df = pd.read_csv(
-                tvar_path,
-                sep="\t",
-                comment="#",
-                header=0,
-                names=["Id", "Comment", "Name", "Kind", "Type", "Value"],
+            df = _read_table(
+                tvar_path, ["Id", "Comment", "Name", "Kind", "Type", "Value"]
             )
 
             for _, row in df.iterrows():
@@ -914,6 +1159,16 @@ class MTFParser:
                 if kind != "NET":
                     continue
 
+                # A twin's value is its share of the merged reaction; the
+                # first twin with a value stands for the reaction
+                if name in self._twin_share:
+                    name, share = self._twin_share[name]
+                    value = value / share if not pd.isna(value) else value
+                    known = [fv for fv in flux_values if fv.flux == name]
+                    if known and (known[0].value is not None or pd.isna(value)):
+                        continue
+                    flux_values = [fv for fv in flux_values if fv.flux != name]
+
                 # Determine bounds based on type
                 # F = Free, D = Dependent, C = Constrained
                 if var_type == "C" and not pd.isna(value):
@@ -943,10 +1198,23 @@ class MTFParser:
                 else:
                     continue
 
+                if name not in self._reactions:
+                    # influx_si also takes fluxes that only constraints
+                    # define (toy's BIOMASS_YIELD); the model has no
+                    # reaction to give a starting value to
+                    unknown.append(name)
+                    continue
                 flux_values.append(flux_value)
 
         except Exception as e:
             raise ValueError(f"Error parsing tvar file {tvar_path}: {e}")
+
+        if unknown:
+            warnings.warn(
+                f"{tvar_path.name}: no reaction for flux variable(s) "
+                f"{sorted(set(unknown))}; their starting values are not read",
+                stacklevel=3,
+            )
 
         if not flux_values and not metab_values:
             return None
@@ -957,6 +1225,59 @@ class MTFParser:
                 metabolitesize_values=metab_values,
             ),
         )
+
+
+def _read_table(
+    path: Path,
+    columns: List[str],
+    aliases: Optional[Dict[str, str]] = None,
+    **kwargs,
+) -> pd.DataFrame:
+    """Read an MTF table by its header names.
+
+    influx_si files may carry more columns than the converter reads (its
+    own ``.mflux`` adds ``Residual``/``Pvalue``, ``.tvar`` adds ``SD`` and
+    ``Struct_identif``), so columns are taken by name.  A table whose
+    header lacks a name is read by position, as before.
+
+    Args:
+        path: The TSV file.
+        columns: The column names the caller uses.
+        aliases: Header name -> name in *columns* (``Specie`` is
+            influx_si's name for ``.linp``'s metabolite column).
+        **kwargs: Passed on to :func:`pandas.read_csv`.
+
+    Returns:
+        The table with exactly *columns*.
+    """
+    df = pd.read_csv(path, sep="\t", comment="#", header=0, **kwargs)
+    df = df.rename(
+        columns=lambda c: (aliases or {}).get(str(c).strip(), str(c).strip())
+    )
+    if all(c in df.columns for c in columns):
+        return df[columns]
+    return pd.read_csv(
+        path, sep="\t", comment="#", header=0, names=columns, **kwargs
+    )
+
+
+def _connected(nodes: List[str], edges: set) -> bool:
+    """Tell whether undirected *edges* (frozenset pairs) connect *nodes*.
+
+    Returns:
+        True if every node is reachable from the first.
+    """
+    reached = {nodes[0]}
+    frontier = [nodes[0]]
+    while frontier:
+        node = frontier.pop()
+        for edge in edges:
+            if node in edge:
+                for other in edge - {node}:
+                    if other in nodes and other not in reached:
+                        reached.add(other)
+                        frontier.append(other)
+    return reached == set(nodes)
 
 
 def parse_mtf(base_path: str) -> FluxomicsData:

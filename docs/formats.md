@@ -69,9 +69,12 @@ variant ids, as 13CFLUX's own constraints between variants require.
 - Every metabolite that no reaction can produce and that has atoms
   becomes an unlabelled `<input>` when no tracer covers it (with a
   warning).
-- Every pool that is produced but never consumed gets an irreversible
-  `<pool>_out` drain reaction, unless its id ends in `_ext` (the
-  convention for external boundary pools) or `add_drains=False`.
+- Every pool that is produced but that no reaction can consume (it is
+  not a reactant, and not a product of a reversible reaction) gets an
+  irreversible `<pool>_out` drain reaction, unless its id ends in `_ext`
+  (the convention for external boundary pools) or `add_drains=False`. A
+  pool produced only by reversible reactions (e.g. a transketolase C2
+  carrier) is balanced by their backward direction and gets no drain.
 - A pool that never appears as a product (e.g. one filled only by the
   backward direction of reversible reactions) is rejected by 13CFLUX;
   the writer warns about it. Write those reactions in the direction of
@@ -83,6 +86,13 @@ steady-state mass balance, but only where the stored values determine
 them uniquely; the others are left out with a warning, as FluxML allows.
 A derived negative net flux on an irreversible reaction raises
 `ValueError`.
+
+**Stoichiometric coefficients.** FluxML has none. A reaction with a
+coefficient its reactant and product lists cannot show (INCA's
+`0.488 Ala + ... -> 39.68 Biomass`) raises `ValueError` instead of being
+written with every coefficient set to 1. Model such a reaction the way
+13CFLUX models write biomass: one efflux per metabolite, tied to the main
+reaction by constraints (`bmAla = 0.488*R67`).
 
 ## MTF (influx_si)
 
@@ -107,6 +117,47 @@ model = parse_mtf("path/to/model")  # reads all files
 write_mtf(model, "path/to/output", experiment_name="exp1")
 ```
 
+Tables are read by their header names, so influx_si's extra columns
+(`.mflux` `Residual`/`Pvalue`, `.tvar` `SD`/`Struct_identif`) are skipped.
+
+### What `write_mtf` writes
+
+**Symmetric metabolites.** A `.netw` reaction has one atom transition. A
+reaction with alternative atom maps (symmetric succinate or fumarate) is
+written as one twin reaction per map, `R24___1`, `R24___2`, … (the FluxML
+variant ids), tied by NET (and, if reversible, XCH) equalities in
+`.cnstr`. These are the twins influx_si itself makes from a
+`(abcd+dcba)` label. The twins share the flux equally, so every other
+file names them instead of the reaction: a constraint on `R24` becomes
+one on `R24___1 + R24___2`, a measurement of `R24` moves to `R24___1`
+with half the value and SD, and its starting value is split. The parser
+does the reverse: reactions named `<R>_1`, `<R>_a` or `<R>___1`, with
+the same metabolites, tied by such equalities, are read as one reaction
+`<R>` with their atom maps.
+
+**Tracer purity.** influx_si feeds exactly the isotopomers listed in
+`.linp`. A label with `purity` is written as the mixture 13CFLUX makes of
+it: labelled positions enriched to the purity, and, as `purity` switches
+on in 13CFLUX, natural ¹³C abundance (1.055 %) on the unlabelled ones.
+Unlabelled glucose at purity 1 is `000000` 0.938, `100000` 0.010, and so
+on, the values x3cflux uses.
+
+**Effluxes and constraints.** influx_si needs a product on every
+reaction, so an efflux `Ala ->` becomes `Ala (abc) -> Ala_ext (abc)` with
+an output-only `_ext` pool; reversible in the model, it is written with
+influx_si's `->` (no exchange flux, net flux of either sign), which is
+how 13CFLUX treats a reaction without products. Constraints are written
+with every flux in the Formula column and a number in Value
+(`0.488*R67 - bmAla == 0`). A measurement of a formula such as
+`R63-R63b` is a measured flux defined by a NET equality
+(`fp_1 - R63 + R63b == 0`); the parser folds such a definition back into
+the measurement.
+
+**Stoichiometric coefficients.** influx_si accepts a coefficient other
+than 1 (`3*ATP`) only on a metabolite without label atoms, since its
+label balance takes outflows from the atom transitions; any other
+coefficient raises `ValueError`.
+
 ## FreeFlux
 
 Tabular format (TSV/CSV/XLSX). Parsed files:
@@ -121,6 +172,10 @@ Tabular format (TSV/CSV/XLSX). Parsed files:
 !!! note
     FreeFlux specifies tracers and constraints via Python API, not
     files. Parsed models will have empty tracers and no constraints.
+
+A stoichiometric coefficient is written directly before the id
+(`0.488Ala+0.281Arg`), as FreeFlux reads it, and read back the same way.
+Every MDV value needs its own SD; an SD of 0 is kept as written.
 
 ```python
 from fluxomics_data_converter.io import parse_freeflux
@@ -154,10 +209,13 @@ fluxo compare ec.yaml                                   # every run's fluxes, by
 
 The check parses each written input back and compares it with the record.
 Differences a writer makes by design are listed apart (`expected_differences`):
-a drain for a pool nothing consumes, a sink pool as an efflux's product, an
-explicit unlabelled input for a source pool. Anything else is a difference
-(`equivalent: false`), for example the succinate symmetry or the tracer
-purity the MTF writer drops.
+a drain for a pool nothing consumes, a sink pool as an efflux's product
+(and the efflux written without exchange flux), an explicit unlabelled
+input for a source pool. Anything else is a difference
+(`equivalent: false`), for example a tracer the FreeFlux writer leaves
+out. Tracers are compared as the isotopomer mixtures they feed in, with
+`purity` read the way 13CFLUX reads it, so a label with purity equals the
+mixture influx_si needs written out.
 
 The code lives in `link/` and needs the optional `linkml` extra
 (`uv sync --extra linkml`), except `compare`:

@@ -381,6 +381,7 @@ class _ByDesign:
     ):
         """Index both models."""
         self.tool = tool
+        self.reference = reference
         self.ref_mets = set(reference.model.metabolites.ids)
         self.written = written
         self.terminal = self.ref_mets - _consumed(reference)
@@ -402,6 +403,16 @@ class _ByDesign:
         only_written = diff.message == "only in b"
         if kind == "metabolite" and only_written and key in self.added_sinks:
             return f"sink pool added by the {self.tool} writer"
+        if kind == "reversibility" and diff.a and not diff.b:
+            reference = self.reference.model.reactions.get_by_id(key)
+            reaction = self.written.model.reactions.get_by_id(key)
+            if not reference.products and set(reaction.products) <= (
+                self.added_sinks
+            ):
+                return (
+                    "efflux written without exchange flux, which 13CFLUX "
+                    "fixes at 0 for a reaction without products"
+                )
         if kind == "reaction" and only_written:
             reaction = self.written.model.reactions.get_by_id(key)
             reactants = set(reaction.reactants)

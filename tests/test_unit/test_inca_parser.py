@@ -12,8 +12,10 @@ from fluxomics_data_converter.io import (
     INCAParser,
     parse,
     parse_fluxml_file,
+    parse_freeflux,
     parse_inca,
     write_fluxml,
+    write_freeflux,
 )
 from fluxomics_data_converter.io._matlab import (
     UNKNOWN,
@@ -23,6 +25,26 @@ from fluxomics_data_converter.io._matlab import (
 )
 
 BENCHMARK_DIR = Path(__file__).parent.parent.parent / "data" / "benchmark"
+
+
+def _unit_biomass(data: FluxomicsData) -> FluxomicsData:
+    """Drop the biomass coefficients, which FluxML cannot write.
+
+    Returns:
+        A copy whose R67 counts every metabolite once.
+    """
+    reactions = [
+        r.model_copy(update={"stoichiometry_dict": None})
+        if r.id == "R67"
+        else r
+        for r in data.model.reactions
+    ]
+    model = data.model.model_copy(
+        update={"reactions": type(data.model.reactions)(reactions)}
+    )
+    return data.model_copy(update={"model": model})
+
+
 INCA_DIR = BENCHMARK_DIR / "INCA"
 EC_SCRIPT = INCA_DIR / "EC.m"
 SYN_SCRIPT = INCA_DIR / "Syn.m"
@@ -470,10 +492,33 @@ class TestFormatIntegration:
         assert isinstance(model, FluxomicsData)
         assert model.metadata.name == "EC"
 
-    def test_inca_to_fluxml_preserves_the_network(self, tmp_path):
+    def test_inca_biomass_coefficients_are_refused_by_fluxml(self, tmp_path):
+        # R67 consumes 0.488 Ala, 0.281 Arg, ...; FluxML has no
+        # stoichiometric coefficients, so writing it would change the model
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             original = parse_inca(EC_SCRIPT)
+        with pytest.raises(ValueError, match="R67: -0.488 Ala"):
+            write_fluxml(original, tmp_path / "EC_from_inca.fml")
+
+    def test_inca_biomass_coefficients_survive_freeflux(self, tmp_path):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            original = parse_inca(EC_SCRIPT)
+            write_freeflux(original, tmp_path / "ff", experiment_name="EC")
+            reparsed = parse_freeflux(tmp_path / "ff")
+        biomass = reparsed.model.reactions.get_by_id("R67")
+        assert biomass.stoichiometry_dict == pytest.approx(
+            original.model.reactions.get_by_id("R67").stoichiometry_dict
+        )
+        # R63 also moves Dummy, which carries no atoms
+        uptake = reparsed.model.reactions.get_by_id("R63")
+        assert "Dummy.ext" in uptake.reactants and "Dummy" in uptake.products
+
+    def test_inca_to_fluxml_preserves_the_network(self, tmp_path):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            original = _unit_biomass(parse_inca(EC_SCRIPT))
             target = tmp_path / "EC_from_inca.fml"
             write_fluxml(original, target)
             reparsed = parse_fluxml_file(target)
@@ -497,17 +542,10 @@ class TestFormatIntegration:
             if len(transition.maps) == 1:
                 assert len(reparsed.model.atom_mappings[rxn_id].maps) == 1
 
-    @pytest.mark.xfail(
-        strict=False,
-        reason="FluxMLWriter._add_product_variants emits whole-reaction "
-        "atom-map variants once per product, so reparsing recombines them "
-        "combinatorially (R38: 2 variants x 4 products -> 16). A FluxML "
-        "writer defect, independent of the INCA reader.",
-    )
     def test_symmetry_variant_counts_survive_fluxml(self, tmp_path):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            original = parse_inca(EC_SCRIPT)
+            original = _unit_biomass(parse_inca(EC_SCRIPT))
             target = tmp_path / "EC_variants.fml"
             write_fluxml(original, target)
             reparsed = parse_fluxml_file(target)

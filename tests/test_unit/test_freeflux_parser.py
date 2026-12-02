@@ -745,3 +745,47 @@ class TestFluxBoundsIntegration:
         _minimal_reactions_tsv(tmp_path)
         model = parse_freeflux(tmp_path)
         assert model.constraints is None
+
+
+class TestMeasuredMdvStandardDeviations:
+    """SDs are kept as written; a row needs one SD per value."""
+
+    def test_zero_sd_is_kept(self, tmp_path):
+        (tmp_path / "reactions.tsv").write_text(
+            "#reaction_ID\tsubstrate_IDs(atom)\tproduct_IDs(atom)\t"
+            "reversibility\nv1\tA(ab)\tB(ab)\t0\n"
+        )
+        (tmp_path / "measured_MDVs.tsv").write_text(
+            "#fragment_ID\tmean\tsd\nB_12\t0.1,0.6,0.3\t0,0.01,0.01\n"
+        )
+        model = parse_freeflux(str(tmp_path))
+        data = model.experiments[0].measurement.data.data
+        assert [d.stddev for d in data] == [0.0, 0.01, 0.01]
+
+    def test_missing_sd_is_an_error(self, tmp_path):
+        (tmp_path / "reactions.tsv").write_text(
+            "#reaction_ID\tsubstrate_IDs(atom)\tproduct_IDs(atom)\t"
+            "reversibility\nv1\tA(ab)\tB(ab)\t0\n"
+        )
+        (tmp_path / "measured_MDVs.tsv").write_text(
+            "#fragment_ID\tmean\tsd\nB_12\t0.1,0.6,0.3\t0.01,0.01\n"
+        )
+        with pytest.raises(ValueError, match="3 mean value"):
+            parse_freeflux(str(tmp_path))
+
+
+class TestStoichiometricCoefficients:
+    def test_coefficients_before_ids_are_read(self, tmp_path):
+        (tmp_path / "reactions.tsv").write_text(
+            "#reaction_ID\tsubstrate_IDs(atom)\tproduct_IDs(atom)\t"
+            "reversibility\n"
+            "v1\tA(ab)\tB(ab)\t0\n"
+            "bm\t0.488B+2.5C\tBiomass\t0\n"
+        )
+        model = parse_freeflux(str(tmp_path))
+        assert model.model.reactions.get_by_id("bm").stoichiometry_dict == {
+            "B": -0.488,
+            "C": -2.5,
+            "Biomass": 1.0,
+        }
+        assert model.model.reactions.get_by_id("v1").stoichiometry_dict is None

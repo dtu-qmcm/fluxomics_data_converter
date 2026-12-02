@@ -4,6 +4,7 @@ FluxML is an XML-based format used by 13CFlux/13CFlux2 for 13C metabolic
 flux analysis.
 """
 
+import re
 import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
@@ -100,9 +101,10 @@ class FluxMLWriter:
       can produce (not a product, and not a reactant of a reversible
       reaction) and that carries atoms is declared as an *unlabelled*
       ``<input>`` in each configuration that has no tracer for it.
-    - 13CFLUX balances every pool, so a pool that is produced but never
-      consumed gets an extra irreversible ``<pool>_out`` drain reaction
-      (``add_drains=True``, the default).  Metabolites whose id ends in
+    - 13CFLUX balances every pool, so a pool that is produced but that no
+      reaction can consume (not a reactant, and not a product of a
+      reversible reaction) gets an extra irreversible ``<pool>_out`` drain
+      reaction (``add_drains=True``, the default).  Metabolites whose id ends in
       ``_ext`` are treated as external boundary pools: they get no drain
       and are left out of the mass balance used to fill in missing flux
       values.
@@ -221,10 +223,10 @@ class FluxMLWriter:
                 and is dropped with a warning.  ``True`` writes ``purity``
                 on every label (the tracer's purity, or 1.0 when unknown).
             add_drains: Add an irreversible ``<pool>_out`` reaction for
-                every pool that is produced but never consumed (except
-                ``*_ext`` pools).  13CFLUX rejects a network with such a
-                pool, so turn this off only if the model already drains
-                its terminal pools.
+                every pool that is produced but that no reaction can
+                consume (except ``*_ext`` pools).  13CFLUX rejects a
+                network with such a pool, so turn this off only if the
+                model already drains its terminal pools.
         """
         self._model = model
         self._apply_na_correction = apply_na_correction
@@ -353,12 +355,15 @@ class FluxMLWriter:
         consumed: set = set()
         produced: set = set()
         producible: set = set()  # produced in either direction
+        consumable: set = set()  # consumed in either direction
         for rxn in reactions:
             consumed.update(rxn.reactants)
             produced.update(rxn.products)
             producible.update(rxn.products)
+            consumable.update(rxn.reactants)
             if rxn.reversibility:
                 producible.update(rxn.reactants)
+                consumable.update(rxn.products)
         tracer_pools = {
             tracer.metabolite
             for exp in self._model.experiments
@@ -384,9 +389,11 @@ class FluxMLWriter:
                 stacklevel=4,
             )
 
+        # A pool that a reversible reaction produces is consumed by its
+        # backward direction (13CFLUX balances it), so it needs no drain.
         sinks = sorted(
             m
-            for m in (produced - consumed - self._input_pools)
+            for m in (produced - consumable - self._input_pools)
             if not m.endswith("_ext")
         )
         self._drains = sinks if self._add_drains else []
@@ -442,14 +449,15 @@ class FluxMLWriter:
                         ann_elem.text = ann.content
 
         # Add reactions
+        self._check_coefficients()
         self._layouts = {}
         for reaction in self._model.model.reactions:
             layout = self._layout_reaction(reaction)
             self._layouts[reaction.id] = layout
             self._add_reaction(rn, reaction, layout)
 
-        # Add drain reactions for sink metabolites (produced but
-        # never consumed).  13CFlux2 / x3cflux requires every output
+        # Add drain reactions for sink metabolites (produced but never
+        # consumable).  13CFlux2 / x3cflux requires every output
         # metabolite to have an explicit sink reaction so the network
         # can be validated as structurally consistent.
         for metab_id in self._drains:
@@ -462,6 +470,38 @@ class FluxMLWriter:
             if atom_count:
                 cfg = " ".join(f"C#{i}@1" for i in range(1, atom_count + 1))
                 reduct.set("cfg", cfg)
+
+    def _check_coefficients(self) -> None:
+        """Refuse reactions whose coefficients FluxML cannot express.
+
+        A FluxML reaction lists its reducts and rproducts once per
+        molecule; it has no stoichiometric coefficients.  Writing a biomass
+        reaction such as ``0.488 Ala + ... -> Biomass`` as if every
+        coefficient were 1 would silently change the model.
+
+        Raises:
+            ValueError: If a reaction has a coefficient its reactant and
+                product lists do not show.
+        """
+        unwritable = {
+            rxn.id: coefficients
+            for rxn in self._model.model.reactions
+            if (coefficients := rxn.unlisted_coefficients())
+        }
+        if unwritable:
+            detail = "; ".join(
+                f"{rxn_id}: "
+                + ", ".join(f"{c:g} {m}" for m, c in list(coeffs.items())[:4])
+                + (", ..." if len(coeffs) > 4 else "")
+                for rxn_id, coeffs in unwritable.items()
+            )
+            raise ValueError(
+                f"FluxML has no stoichiometric coefficients, so these "
+                f"reactions cannot be written: {detail}. Model each "
+                f"non-unit coefficient as its own efflux reaction tied to "
+                f"the main reaction by a constraint (how 13CFLUX models "
+                f"write biomass), then convert."
+            )
 
     def _add_reaction(
         self, rn: ET.Element, reaction, layout: _ReactionLayout
@@ -735,6 +775,10 @@ class FluxMLWriter:
             )
         if len(ids) == 1:
             ids = [reaction.id]
+        elif not all(i.startswith(f"{reaction.id}___") for i in ids):
+            # 13CFLUX readers take the reaction id from the variant ids
+            # ("R24___1 R24___2" is reaction R24), so name them that way
+            ids = [f"{reaction.id}___{k}" for k in range(1, len(ids) + 1)]
         red_lists, prod_lists = layout(red, prod)
         return _ReactionLayout(ids, red_lists, prod_lists)
 
@@ -965,7 +1009,9 @@ class FluxMLWriter:
                     emit(flux_id, "net", derived[rxn_id] / len(ids))
 
         for pv in stored.metabolitesize_values if stored else []:
-            pv_elem = ET.SubElement(variables, "poolvalue")
+            if pv.value is None:
+                continue
+            pv_elem = ET.SubElement(variables, "poolsizevalue")
             pv_elem.set("pool", pv.metabolite)
             pv_elem.text = str(pv.value)
 
@@ -1170,15 +1216,14 @@ class FluxMLWriter:
                 datum_elem.set("stddev", str(datum.stddev))
                 if datum.time is not None:
                     datum_elem.set("time", str(datum.time))
-                # Weight is typically the isotopomer index
-                if datum.weight is not None:
-                    datum_elem.set("weight", str(datum.weight))
-                elif "M" in datum.id:
-                    weight = datum.id.split("M")[-1]
-                    try:
-                        datum_elem.set("weight", weight)
-                    except (ValueError, TypeError):
-                        pass
+                # Weight is the mass isotopomer index: the datum's own, or
+                # the ``M<k>`` suffix of a ``<group>:M<k>`` datum id
+                weight = datum.weight
+                if weight is None:
+                    suffix = re.search(r":M(\d+)$", datum.id)
+                    weight = suffix.group(1) if suffix else None
+                if weight is not None:
+                    datum_elem.set("weight", str(weight))
                 datum_elem.text = str(datum.value)
 
             # Apply ¹³C natural abundance correction if requested
@@ -1314,7 +1359,7 @@ def write_fluxml(
             natural ¹³C abundance.  Default False: ideal inputs, no
             ``purity`` attribute.  See :meth:`FluxMLWriter.write`.
         add_drains: Add a ``<pool>_out`` reaction for every pool that is
-            produced but never consumed (default True).
+            produced but that no reaction can consume (default True).
     """
     writer = FluxMLWriter()
     writer.write(

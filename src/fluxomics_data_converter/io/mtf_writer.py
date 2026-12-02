@@ -11,12 +11,14 @@ Each model consists of multiple files with a shared basename:
     - .opt: Options/command arguments
 """
 
+import re
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
 from collections import defaultdict
 
 from ..core.core import FluxomicsData, LabelingExperiments
-from ..model.atom_mapping import AtomTransition
+from ..model.atom_mapping import AtomMap
+from ._linear import decimal, formula_text, linear_terms, relation_terms
 
 
 class MTFWriter:
@@ -27,13 +29,25 @@ class MTFWriter:
     model contains more than one experiment ``experiment_name`` must be
     provided.
 
+    How model features map onto influx_si (see docs/formats.md):
+
+    - A reaction with alternative atom maps (a symmetric molecule) becomes
+      twin reactions ``R___1``, ``R___2``, ... tied by ``.cnstr``
+      equalities (:meth:`_symmetric_twins`).
+    - A tracer label with ``purity`` is written as the full isotopomer
+      mixture 13CFLUX makes of it (:meth:`_write_linp`).
+    - An efflux gets an output-only ``_ext`` product; a coefficient other
+      than 1 is allowed only on a metabolite without label atoms.
+
     Known limitations
     -----------------
     - Reactions are grouped under a single ``"Other"`` pathway heading
       because ``Reaction`` does not carry a ``pathway`` attribute.
-    - Irreversible reactions are written with the ``"->>"`  arrow (net ≥ 0),
-      not ``"->"`` (unconstrained net).
-    - ``.tvar`` always writes ``kind = NET``; XCH kind is not preserved.
+    - Irreversible reactions are written with the ``"->>"``  arrow
+      (net ≥ 0), not ``"->"`` (unconstrained net).
+    - ``.tvar`` writes the stored values only; reversible reactions
+      without a stored exchange flux get no XCH row, which influx_i (the
+      INST solver) rejects.
 
     Example::
 
@@ -49,6 +63,13 @@ class MTFWriter:
         self._model: Optional[FluxomicsData] = None
         self._experiment: Optional[LabelingExperiments] = None
         self._metabolite_atom_counts: Dict[str, int] = {}
+        # Reaction id -> (twin id, atom map, flux share) for reactions
+        # written as twins (see _symmetric_twins); twin id -> reaction id
+        self._twins: Dict[str, List[Tuple[str, AtomMap, float]]] = {}
+        self._twin_of: Dict[str, str] = {}
+        # Measured flux id -> coefficients of the formula it stands for, for
+        # measurements of more than one flux (see _write_mflux)
+        self._measured_formulas: Dict[str, Dict[str, float]] = {}
 
     def _compute_metabolite_atom_counts(self) -> Dict[str, int]:
         """Infer atom counts for each metabolite from atom transitions.
@@ -71,6 +92,183 @@ class MTFWriter:
                 )
         return counts
 
+    def _sink_metabolites(self) -> List[str]:
+        """Find the pools that get an ``<pool>_out`` drain reaction.
+
+        influx_si treats a metabolite that no reaction consumes as an
+        output: it is not balanced and its measurements are silently
+        ignored.  A drain keeps such a pool internal.  A pool produced by a
+        reversible reaction is consumed by its backward direction (influx_si
+        counts both sides of a reversible reaction), so it needs no drain.
+        Input pools and ``*_ext`` pools (the external products of existing
+        drains, e.g. ``E_ext`` from ``E_out: E ->> E_ext``) get none either.
+
+        Returns:
+            The pool ids, sorted.
+        """
+        produced: set = set()
+        consumable: set = set()
+        for rxn in self._model.model.reactions:
+            produced.update(rxn.products)
+            consumable.update(rxn.reactants)
+            if rxn.reversibility:
+                consumable.update(rxn.products)
+        input_pools = {
+            tracer.metabolite
+            for exp in self._model.experiments
+            for tracer in exp.tracers
+        }
+        return sorted(
+            m
+            for m in (produced - consumable - input_pools)
+            if not m.endswith("_ext")
+        )
+
+    def _atom_count(self, metab_id: str) -> int:
+        """Return the number of label atoms a metabolite carries.
+
+        Returns:
+            ``Metabolite.atoms``, else the count seen in the atom maps, else 0.
+        """
+        metab = next(
+            (m for m in self._model.model.metabolites if m.id == metab_id),
+            None,
+        )
+        return (
+            (metab.atoms if metab else None)
+            or self._metabolite_atom_counts.get(metab_id)
+            or 0
+        )
+
+    def _check_coefficients(self) -> None:
+        """Refuse coefficients influx_si cannot use.
+
+        influx_si accepts a coefficient other than 1 (``3.0*ATP``) only on a
+        metabolite without label atoms: its label balance takes outflows
+        from the atom transitions alone, so ``0.488 Ala`` in a biomass
+        reaction would leave alanine's label balance wrong.
+
+        Raises:
+            ValueError: If a reaction has such a coefficient on a labelled
+                metabolite, or on one it lists more than once.
+        """
+        unwritable: Dict[str, List[str]] = {}
+        for rxn in self._model.model.reactions:
+            for met, coefficient in rxn.unlisted_coefficients().items():
+                listed = rxn.reactants + rxn.products
+                if self._atom_count(met) or listed.count(met) != 1:
+                    unwritable.setdefault(rxn.id, []).append(
+                        f"{coefficient:g} {met}"
+                    )
+        if unwritable:
+            detail = "; ".join(
+                f"{rxn_id}: "
+                + ", ".join(terms[:4])
+                + (", ..." if len(terms) > 4 else "")
+                for rxn_id, terms in unwritable.items()
+            )
+            raise ValueError(
+                f"influx_si allows stoichiometric coefficients other than 1 "
+                f"only on metabolites without label atoms, so these "
+                f"reactions cannot be written: {detail}. Model each such "
+                f"coefficient as its own efflux reaction (with atoms) tied "
+                f"to the main reaction by a .cnstr equality, then convert."
+            )
+
+    def _symmetric_twins(
+        self,
+    ) -> Dict[str, List[Tuple[str, AtomMap, float]]]:
+        """Split each reaction with alternative atom maps into twins.
+
+        A ``.netw`` reaction has one atom transition.  A reaction whose atom
+        maps differ (a symmetric molecule such as succinate can be formed
+        in two orientations) is written as one reaction per map, each
+        carrying an equal share of the flux, tied together by NET (and, if
+        reversible, XCH) equalities in ``.cnstr``.  These are the twins
+        influx_si itself makes from a ``(abcd+dcba)`` label.  A twin is
+        named after its map (FluxML's ``R24___1``), else
+        ``<reaction>___<k>``; every other file names the twins instead of
+        the reaction.
+
+        Returns:
+            Reaction id to its ``(twin id, atom map, flux share)`` list, for
+            the reactions that need twins.
+
+        Raises:
+            ValueError: If a reaction's maps have unequal weights, or a twin
+                id is already taken.
+        """
+        ids = {r.id for r in self._model.model.reactions}
+        twins: Dict[str, List[Tuple[str, AtomMap, float]]] = {}
+        for rxn in self._model.model.reactions:
+            mapping = self._model.model.atom_mappings.get(rxn.id)
+            if not mapping or len(mapping.maps) < 2:
+                continue
+            maps = list(mapping.maps.items())
+            if len({frozenset(m.mapping.items()) for _, m in maps}) == 1:
+                continue
+            weights = mapping.weights or {}
+            if len({round(weights.get(k, 1.0), 12) for k, _ in maps}) > 1:
+                raise ValueError(
+                    f"Reaction {rxn.id!r}: its atom maps have unequal "
+                    f"weights {weights}; MTF twins share a flux equally."
+                )
+            names = [
+                key
+                if key.startswith(rxn.id) and re.fullmatch(r"[^\s+():]+", key)
+                else f"{rxn.id}___{i}"
+                for i, (key, _) in enumerate(maps, start=1)
+            ]
+            if len(set(names)) < len(names) or set(names) & ids:
+                raise ValueError(
+                    f"Reaction {rxn.id!r}: twin ids {names} for its atom "
+                    f"maps clash with each other or with reaction ids."
+                )
+            twins[rxn.id] = [
+                (name, atom_map, 1.0 / len(maps))
+                for name, (_, atom_map) in zip(names, maps)
+            ]
+        return twins
+
+    def _twin_terms(self, coefficients: Dict[str, float]) -> Dict[str, float]:
+        """Replace each twinned reaction in a formula by its twins' sum.
+
+        Returns:
+            The coefficients with ``R`` replaced by ``R___1 + R___2 ...``.
+        """
+        result: Dict[str, float] = {}
+        for name, coefficient in coefficients.items():
+            for twin, _, _ in self._twins.get(name, [(name, None, 1.0)]):
+                result[twin] = result.get(twin, 0.0) + coefficient
+        return result
+
+    def _mentions_twinned(self, text: str) -> bool:
+        """Tell whether a formula names a reaction written as twins.
+
+        Returns:
+            True if a twinned reaction id occurs as a whole token.
+        """
+        return any(
+            re.search(rf"(?<![\w.]){re.escape(rxn_id)}(?![\w.])", text)
+            for rxn_id in self._twins
+        )
+
+    @staticmethod
+    def _coefficients(reaction) -> Dict[str, float]:
+        """Return a reaction's signed stoichiometric coefficients.
+
+        Returns:
+            Metabolite id to coefficient (negative for reactants).
+        """
+        if reaction.stoichiometry_dict:
+            return dict(reaction.stoichiometry_dict)
+        coefficients: Dict[str, float] = defaultdict(float)
+        for met_id in reaction.reactants:
+            coefficients[met_id] -= 1.0
+        for met_id in reaction.products:
+            coefficients[met_id] += 1.0
+        return dict(coefficients)
+
     def write(
         self,
         model: FluxomicsData,
@@ -91,10 +289,18 @@ class MTFWriter:
         Raises:
             ValueError: If experiment_name is not found, or if multiple
                 experiments exist and experiment_name is None.
-        """
+        """  # noqa: DOC502 - also raised by the checks it calls
         self._model = model
         base_path = Path(base_path)
         self._metabolite_atom_counts = self._compute_metabolite_atom_counts()
+        self._check_coefficients()
+        self._twins = self._symmetric_twins()
+        self._twin_of = {
+            twin: rxn_id
+            for rxn_id, twins in self._twins.items()
+            for twin, _, _ in twins
+        }
+        self._measured_formulas = {}
 
         # Select experiment
         if experiment_name:
@@ -125,8 +331,11 @@ class MTFWriter:
             if self._experiment.measurement.model.flux_measurement:
                 self._write_mflux(base_path.with_suffix(".mflux"))
 
-        if model.constraints or (
-            self._experiment and self._experiment.constraints
+        if (
+            model.constraints
+            or (self._experiment and self._experiment.constraints)
+            or self._twins
+            or self._measured_formulas
         ):
             self._write_cnstr(base_path.with_suffix(".cnstr"))
 
@@ -174,134 +383,128 @@ class MTFWriter:
             lines.append("# " + "-" * 60)
 
             for reaction in reactions:
-                line = self._format_reaction(reaction)
-                lines.append(line)
+                if reaction.id in self._twins:
+                    for twin, atom_map, _ in self._twins[reaction.id]:
+                        lines.append(
+                            self._format_reaction(reaction, twin, atom_map)
+                        )
+                else:
+                    lines.append(self._format_reaction(reaction))
 
             lines.append("#")
 
-        # Add drain reactions for sink metabolites
-        # (produced but never consumed).
-        # influx_si requires every measured metabolite to have at least one
-        # consuming reaction to be treated as "internal" — without a drain,
-        # the metabolite is external and its measurements are silently ignored.
-        consumed: set = set()
-        produced: set = set()
-        for rxn in self._model.model.reactions:
-            consumed.update(rxn.reactants)
-            produced.update(rxn.products)
-        input_pools = {
-            tracer.metabolite
-            for exp in self._model.experiments
-            for tracer in exp.tracers
-        }
-        # Exclude _ext metabolites: they are the external products of existing
-        # drain reactions (e.g. E_ext from "E_out: E ->> E_ext") and must not
-        # get an additional drain reaction of their own.
-        sink_metabolites = sorted(
-            m
-            for m in (produced - consumed - input_pools)
-            if not m.endswith("_ext")
-        )
+        # Add drain reactions for sink metabolites (see _sink_metabolites)
+        sink_metabolites = self._sink_metabolites()
         if sink_metabolites:
             lines.append(
                 "# Drain reactions (auto-generated for sink metabolites)"
             )
             lines.append("# " + "-" * 60)
             for metab_id in sink_metabolites:
-                metab = next(
-                    (
-                        m
-                        for m in self._model.model.metabolites
-                        if m.id == metab_id
-                    ),
-                    None,
-                )
-                atom_count = (
-                    (metab.atoms if metab else None)
-                    or self._metabolite_atom_counts.get(metab_id)
-                    or 0
-                )
-                if atom_count:
-                    atoms = "".join(
-                        chr(ord("a") + i) for i in range(min(atom_count, 26))
-                    )
-                    # influx_si requires balanced atom transitions:
-                    # add an external product ({metab_id}_ext) so
-                    # both sides carry the same atoms. {metab_id}_ext
-                    # only appears as a product → treated as external.
-                    lines.append(
-                        f"{metab_id}_out: {metab_id} ({atoms}) ->> "
-                        f"{metab_id}_ext ({atoms})"
-                    )
-                else:
-                    lines.append(f"{metab_id}_out: {metab_id} ->>")
+                lines.append(self._efflux(f"{metab_id}_out", metab_id, "->>"))
             lines.append("#")
 
         with open(filepath, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
-    def _format_reaction(self, reaction) -> str:
+    def _sink_name(self, base: str) -> str:
+        """Name an external product that no model metabolite already uses.
+
+        Returns:
+            ``<base>_ext``, or ``<base>_ext2``, ... if that is taken.
+        """
+        taken = {m.id for m in self._model.model.metabolites}
+        name, k = f"{base}_ext", 1
+        while name in taken:
+            k += 1
+            name = f"{base}_ext{k}"
+        return name
+
+    def _efflux(self, rxn_id: str, metab_id: str, arrow: str) -> str:
+        """Write ``metab -> metab_ext``, the atoms followed into the sink.
+
+        influx_si needs a product on every reaction and the same atoms on
+        both sides; the ``_ext`` product only this reaction makes is an
+        output to influx_si, so the flux leaves the network.
+
+        Returns:
+            The ``.netw`` line.
+        """
+        sink = self._sink_name(metab_id)
+        atom_count = self._atom_count(metab_id)
+        if not atom_count:
+            return f"{rxn_id}: {metab_id} {arrow} {sink}"
+        atoms = "".join(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"[i]
+            for i in range(min(atom_count, 52))
+        )
+        return f"{rxn_id}: {metab_id} ({atoms}) {arrow} {sink} ({atoms})"
+
+    def _format_reaction(
+        self,
+        reaction,
+        rxn_id: Optional[str] = None,
+        atom_map: Optional[AtomMap] = None,
+    ) -> str:
         """Format a single reaction line for .netw file.
+
+        Args:
+            reaction: The model reaction.
+            rxn_id: Id to write (a twin's), default the reaction's.
+            atom_map: Atom map to write, default the reaction's first.
 
         Returns:
             The formatted reaction string.
         """
-        rxn_id = reaction.id
+        rxn_id = rxn_id or reaction.id
         reversible = reaction.reversibility
 
         # Get atom transition if exists
-        atom_mapping = self._model.model.atom_mappings.get(rxn_id)
+        if atom_map is None:
+            atom_mapping = self._model.model.atom_mappings.get(reaction.id)
+            if atom_mapping and atom_mapping.maps:
+                atom_map = next(iter(atom_mapping.maps.values()))
 
         # Build reactant and product strings
+        coefficients = reaction.unlisted_coefficients()
         reactants_str = self._format_compounds(
-            reaction.reactants, atom_mapping, is_reactant=True
+            reaction.reactants, atom_map, True, coefficients
         )
         products_str = self._format_compounds(
-            reaction.products, atom_mapping, is_reactant=False
+            reaction.products, atom_map, False, coefficients
         )
 
         # Build arrow based on reversibility
         arrow = "<->" if reversible else "->>"
 
-        # Handle drain reactions with no products.
-        # influx_si requires an explicit external product for atom balance.
-        # If this looks like a drain (_out suffix), synthesise one from the
-        # reactant atom count; otherwise emit with an empty product side.
+        # Handle efflux reactions with no products.  influx_si cannot read
+        # an empty right-hand side, and needs balanced atoms: write an
+        # external product that only this reaction makes (so influx_si
+        # treats it as an output), carrying the reactant's atoms.  13CFLUX
+        # fixes the exchange flux of a reaction without products at 0 and
+        # leaves the net flux's sign free, which is influx_si's "->"; a
+        # "<->" here would make the product a balanced pool.
         if not reaction.products:
-            if rxn_id.endswith("_out") and reaction.reactants:
-                metab_id = reaction.reactants[0]
-                metab = next(
-                    (
-                        m
-                        for m in self._model.model.metabolites
-                        if m.id == metab_id
-                    ),
-                    None,
-                )
-                atom_count = (
-                    (metab.atoms if metab else None)
-                    or self._metabolite_atom_counts.get(metab_id)
-                    or 0
-                )
-                if atom_count:
-                    atoms = "".join(
-                        chr(ord("a") + i) for i in range(min(atom_count, 26))
-                    )
-                    return (
-                        f"{rxn_id}: {metab_id} ({atoms}) {arrow} "
-                        f"{metab_id}_ext ({atoms})"
-                    )
-            return f"{rxn_id}: {reactants_str} {arrow}"
+            arrow = "->" if reversible else "->>"
+            if len(reaction.reactants) == 1 and not coefficients:
+                return self._efflux(rxn_id, reaction.reactants[0], arrow)
+            return (
+                f"{rxn_id}: {reactants_str} {arrow} {self._sink_name(rxn_id)}"
+            )
 
         return f"{rxn_id}: {reactants_str} {arrow} {products_str}"
 
     def _format_compounds(
         self,
         compounds: List[str],
-        atom_mapping: Optional[AtomTransition],
+        atom_map: Optional[AtomMap],
         is_reactant: bool,
+        coefficients: Optional[Dict[str, float]] = None,
     ) -> str:
         """Format compounds with atom transitions for .netw file.
+
+        A coefficient from *coefficients* (only unlabelled metabolites, see
+        :meth:`_check_coefficients`) is written as ``3*ATP``.
 
         Returns:
             The formatted compounds string.
@@ -319,10 +522,7 @@ class MTFWriter:
 
             # Get atom letters if atom transition exists
             atoms_str = ""
-            if atom_mapping and atom_mapping.maps:
-                # Get the first (or only) atom map
-                atom_map = next(iter(atom_mapping.maps.values()))
-
+            if atom_map is not None:
                 if is_reactant:
                     # For reactants, collect atoms that are sources
                     atoms = self._get_reactant_atoms(atom_map, cpd_id, instance)
@@ -333,7 +533,13 @@ class MTFWriter:
                 if atoms:
                     atoms_str = f" ({atoms})"
 
-            parts.append(f"{cpd_id}{atoms_str}")
+            coefficient = (coefficients or {}).get(cpd_id)
+            prefix = (
+                f"{decimal(abs(coefficient))}*"
+                if coefficient is not None
+                else ""
+            )
+            parts.append(f"{prefix}{cpd_id}{atoms_str}")
 
         return " + ".join(parts)
 
@@ -421,6 +627,12 @@ class MTFWriter:
         r"""Write .linp file containing tracer specifications.
 
         Format (TSV): Id\tComment\tSpecie\tIsotopomer\tValue
+
+        influx_si has no purity setting: it feeds exactly the isotopomers
+        listed.  A tracer whose labels carry a purity (which in 13CFLUX also
+        gives the unlabelled positions natural ¹³C abundance) is therefore
+        written as the full mixture it stands for (see
+        :meth:`Tracers.isotopomer_fractions`).
         """
         lines = []
         lines.append("Id\tComment\tSpecie\tIsotopomer\tValue")
@@ -428,9 +640,14 @@ class MTFWriter:
         if self._experiment and self._experiment.tracers:
             for tracer in self._experiment.tracers:
                 metabolite = tracer.metabolite
-                for label in tracer.labels:
-                    isotopomer = label.labeled_pattern
-                    fraction = label.fraction
+                if any(label.purity is not None for label in tracer.labels):
+                    fractions = tracer.isotopomer_fractions().items()
+                else:
+                    fractions = [
+                        (label.labeled_pattern, label.fraction)
+                        for label in tracer.labels
+                    ]
+                for isotopomer, fraction in fractions:
                     lines.append(f"\t\t{metabolite}\t{isotopomer}\t{fraction}")
 
         with open(filepath, "w", encoding="utf-8") as f:
@@ -579,6 +796,12 @@ class MTFWriter:
         r"""Write .mflux file containing flux measurements.
 
         Format (TSV): Id\tComment\tFlux\tValue\tSD
+
+        The Flux column names one flux.  A measurement of a formula, such as
+        FluxML's ``R63-R63b``, measures a flux named after the measurement
+        (``fp_1``) that a NET equality in ``.cnstr`` defines
+        (``fp_1 - R63 + R63b == 0``), which is how influx_si models such
+        measurements.
         """
         lines = []
         lines.append("Id\tComment\tFlux\tValue\tSD")
@@ -609,12 +832,64 @@ class MTFWriter:
                 # Find matching datum
                 datum = datum_lookup.get(flux_id)
                 if datum:
-                    lines.append(
-                        f"\t\t{expression}\t{datum.value}\t{datum.stddev}"
-                    )
+                    value, sd = datum.value, datum.stddev
+                    terms = linear_terms(expression)
+                    if terms and terms != {expression.strip(): 1.0}:
+                        expression = self._measured_flux(flux_id, terms)
+                    elif self._mentions_twinned(expression):
+                        expression, share = self._measured_twin(expression)
+                        value, sd = value * share, sd * share
+                    lines.append(f"\t\t{expression}\t{value}\t{sd}")
 
         with open(filepath, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
+
+    def _measured_flux(
+        self, measurement_id: str, terms: Dict[str, float]
+    ) -> str:
+        """Name the flux a formula measurement measures (see _write_mflux).
+
+        Returns:
+            The measurement's id, or ``meas_<k>`` when that id is not a
+            usable, unused flux name.
+        """
+        taken = (
+            {r.id for r in self._model.model.reactions}
+            | set(self._twin_of)
+            | {m.id for m in self._model.model.metabolites}
+            | set(self._measured_formulas)
+        )
+        name = measurement_id
+        k = len(self._measured_formulas)
+        while name in taken or not re.fullmatch(r"[A-Za-z_][\w.]*", name):
+            k += 1
+            name = f"meas_{k}"
+        self._measured_formulas[name] = terms
+        return name
+
+    def _measured_twin(self, expression: str) -> Tuple[str, float]:
+        """Move a flux measurement of a twinned reaction onto its first twin.
+
+        ``.mflux`` names one flux.  The twins share the reaction's flux
+        equally, so ``R = v ± s`` is exactly ``R___1 = v/n ± s/n``.
+
+        Returns:
+            The first twin's id and its share of the flux.
+
+        Raises:
+            ValueError: If the measurement is not of a single reaction.
+        """
+        terms = relation_terms(expression)
+        coefficients = terms[0] if terms else {}
+        if len(coefficients) == 1:
+            ((name, coefficient),) = coefficients.items()
+            if coefficient == 1.0 and name in self._twins:
+                twin, _, share = self._twins[name][0]
+                return twin, share
+        raise ValueError(
+            f"Flux measurement {expression!r} involves a reaction written as "
+            f"twins; .mflux can only measure a single reaction."
+        )
 
     def _write_cnstr(self, filepath: Path) -> None:
         r"""Write .cnstr file containing constraints.
@@ -639,20 +914,63 @@ class MTFWriter:
             # Write NET constraints
             if constraints.net and constraints.net.formulas:
                 for formula in constraints.net.formulas:
-                    expression = formula.expression
-                    # Parse expression to extract operator and value
-                    op, lhs, rhs = self._parse_constraint_expression(expression)
+                    op, lhs, rhs = self._constraint_row(formula.expression)
                     lines.append(f"\t\tNET\t{lhs}\t{op}\t{rhs}")
 
             # Write XCH constraints
             if constraints.xch and constraints.xch.formulas:
                 for formula in constraints.xch.formulas:
-                    expression = formula.expression
-                    op, lhs, rhs = self._parse_constraint_expression(expression)
+                    op, lhs, rhs = self._constraint_row(formula.expression)
                     lines.append(f"\t\tXCH\t{lhs}\t{op}\t{rhs}")
+
+        # Define the fluxes that formula measurements measure
+        for name, terms in self._measured_formulas.items():
+            definition = {name: 1.0}
+            for flux, coefficient in self._twin_terms(terms).items():
+                definition[flux] = definition.get(flux, 0.0) - coefficient
+            formula, value = formula_text(definition)
+            lines.append(f"\t\tNET\t{formula}\t==\t{value}")
+
+        # Tie each reaction's twins together (see _symmetric_twins)
+        reversible = {
+            r.id: r.reversibility for r in self._model.model.reactions
+        }
+        for rxn_id, twins in self._twins.items():
+            first = twins[0][0]
+            for twin, _, _ in twins[1:]:
+                lines.append(f"\t\tNET\t{first} - {twin}\t==\t0")
+                if reversible[rxn_id]:
+                    lines.append(f"\t\tXCH\t{first} - {twin}\t==\t0")
 
         with open(filepath, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
+
+    def _constraint_row(self, expression: str) -> Tuple[str, str, str]:
+        """Split a constraint into ``.cnstr`` columns.
+
+        influx_si wants every flux in the Formula column and a number in
+        the Value column, so ``0.488*R67 = bmAla`` is written as
+        ``0.488*R67 - bmAla == 0``.  A reaction written as twins is
+        replaced by their sum (``R`` becomes ``R___1 + R___2``).
+
+        Returns:
+            A tuple of (operator, formula, value).
+
+        Raises:
+            ValueError: If a constraint on a twinned reaction is not linear.
+        """
+        terms = relation_terms(expression)
+        if terms is None:
+            if self._mentions_twinned(expression):
+                raise ValueError(
+                    f"Constraint {expression!r} involves a reaction written "
+                    f"as twins but is not a linear formula, so it cannot be "
+                    f"rewritten over the twins."
+                )
+            return self._parse_constraint_expression(expression)
+        coefficients, op = terms
+        formula, value = formula_text(self._twin_terms(coefficients))
+        return op, formula, value
 
     def _parse_constraint_expression(
         self, expression: str
@@ -668,7 +986,8 @@ class MTFWriter:
         match = re.match(r"^(.+?)\s*(==|>=|<=|=)\s*(.+)$", expression)
         if match:
             lhs = match.group(1).strip()
-            op = match.group(2)
+            # influx_si knows ==, >= and <= only
+            op = "==" if match.group(2) == "=" else match.group(2)
             rhs = match.group(3).strip()
             return op, lhs, rhs
 
@@ -697,19 +1016,10 @@ class MTFWriter:
         metabolites = list(self._model.model.metabolites)
         met_idx = {m.id: i for i, m in enumerate(metabolites)}
 
-        all_consumed: set = set()
-        all_produced: set = set()
-        for rxn in reactions:
-            all_consumed.update(rxn.reactants)
-            all_produced.update(rxn.products)
         input_pools = {
             t.metabolite for exp in self._model.experiments for t in exp.tracers
         }
-        sink_mets = sorted(
-            m
-            for m in (all_produced - all_consumed - input_pools)
-            if not m.endswith("_ext")
-        )
+        sink_mets = self._sink_metabolites()
         drain_ids = [f"{m}_out" for m in sink_mets]
         all_rxn_names = rxn_names + drain_ids
         n_all = len(all_rxn_names)
@@ -717,12 +1027,9 @@ class MTFWriter:
         # Build stoichiometric matrix (internal metabolites only)
         S = np.zeros((len(metabolites), n_all))
         for j, rxn in enumerate(reactions):
-            for met_id in rxn.reactants:
+            for met_id, coefficient in self._coefficients(rxn).items():
                 if met_id in met_idx:
-                    S[met_idx[met_id], j] -= 1.0
-            for met_id in rxn.products:
-                if met_id in met_idx:
-                    S[met_idx[met_id], j] += 1.0
+                    S[met_idx[met_id], j] += coefficient
         for k, met_id in enumerate(sink_mets):
             if met_id in met_idx:
                 S[met_idx[met_id], n_rxn + k] -= 1.0
@@ -734,10 +1041,11 @@ class MTFWriter:
         n_int = len(int_row_indices)
 
         # Stored simulation values: zero-valued reactions are candidates for D
-        stored_vals: Dict[str, float] = {}
-        if self._experiment and self._experiment.simulation:
-            for fv in self._experiment.simulation.variables.flux_values:
-                stored_vals[fv.flux] = abs(fv.value or 0.0)
+        stored_vals: Dict[str, float] = {
+            name: abs(value or 0.0)
+            for name, kind, value in self._reaction_flux_values()
+            if kind == "NET"
+        }
 
         # D candidates: zero-valued reactions + drain reactions
         threshold = 1e-9
@@ -773,6 +1081,41 @@ class MTFWriter:
 
         return dependent
 
+    def _reaction_flux_values(
+        self,
+    ) -> List[Tuple[str, str, Optional[float]]]:
+        """Return the stored flux values per model reaction and kind.
+
+        A value stored for a twin (FluxML stores a variant reaction's values
+        under ``R24___1``) is the twin's share of its reaction's flux, so it
+        is scaled up to the reaction; one twin per reaction and kind is
+        enough.
+
+        Returns:
+            ``(reaction id, "NET" or "XCH", value)`` in stored order.
+        """
+        if not (
+            self._experiment
+            and self._experiment.simulation
+            and self._experiment.simulation.variables
+        ):
+            return []
+        result = []
+        seen = set()
+        for fv in self._experiment.simulation.variables.flux_values:
+            kind = "XCH" if fv.type == "xch" else "NET"
+            name, value = fv.flux, fv.value
+            if name in self._twin_of:
+                rxn_id = self._twin_of[name]
+                share = next(
+                    w for twin, _, w in self._twins[rxn_id] if twin == name
+                )
+                name, value = rxn_id, None if value is None else value / share
+            if (name, kind) not in seen:
+                seen.add((name, kind))
+                result.append((name, kind, value))
+        return result
+
     def _solve_balanced_starting_values(
         self,
         dependent_ids: set,
@@ -799,27 +1142,16 @@ class MTFWriter:
         input_pools = {
             t.metabolite for exp in self._model.experiments for t in exp.tracers
         }
-        sink_mets = sorted(
-            m
-            for m in (
-                {m for rxn in reactions for m in rxn.products}
-                - {m for rxn in reactions for m in rxn.reactants}
-                - input_pools
-            )
-            if not m.endswith("_ext")
-        )
+        sink_mets = self._sink_metabolites()
 
         all_rxn_names = rxn_names + drain_ids
         n_all = len(all_rxn_names)
 
         S = np.zeros((len(metabolites), n_all))
         for j, rxn in enumerate(reactions):
-            for met_id in rxn.reactants:
+            for met_id, coefficient in self._coefficients(rxn).items():
                 if met_id in met_idx:
-                    S[met_idx[met_id], j] -= 1.0
-            for met_id in rxn.products:
-                if met_id in met_idx:
-                    S[met_idx[met_id], j] += 1.0
+                    S[met_idx[met_id], j] += coefficient
         for k, met_id in enumerate(sink_mets):
             if met_id in met_idx:
                 S[met_idx[met_id], n_rxn + k] -= 1.0
@@ -829,7 +1161,11 @@ class MTFWriter:
         ]
         S_int = S[int_rows, :]
 
-        stored = {fv.flux: (fv.value or 0.0) for fv in flux_values}
+        stored = {
+            name: (value or 0.0)
+            for name, kind, value in flux_values
+            if kind == "NET"
+        }
         d_cols = [i for i, n in enumerate(all_rxn_names) if n in dependent_ids]
         f_cols = [
             i for i, n in enumerate(all_rxn_names) if n not in dependent_ids
@@ -899,21 +1235,7 @@ class MTFWriter:
 
             if sim.variables:
                 # Drain reactions (auto-generated sinks)
-                all_consumed_: set = set()
-                all_produced_: set = set()
-                for rxn in self._model.model.reactions:
-                    all_consumed_.update(rxn.reactants)
-                    all_produced_.update(rxn.products)
-                input_pools_ = {
-                    t.metabolite
-                    for exp in self._model.experiments
-                    for t in exp.tracers
-                }
-                sink_ids_ = sorted(
-                    m
-                    for m in (all_produced_ - all_consumed_ - input_pools_)
-                    if not m.endswith("_ext")
-                )
+                sink_ids_ = self._sink_metabolites()
                 drain_ids_ = [f"{m}_out" for m in sink_ids_]
 
                 # QR-based F/D assignment from stoichiometric null space
@@ -921,20 +1243,32 @@ class MTFWriter:
 
                 # Compute mass-balanced starting values
                 # (solve S[:,D]*v_D = -S[:,F]*v_F)
+                flux_values = self._reaction_flux_values()
                 balanced = self._solve_balanced_starting_values(
                     dependent_ids,
-                    sim.variables.flux_values,
+                    flux_values,
                     drain_ids_,
                 )
 
                 # Write flux rows (F or D only — C is not valid for any
-                # flux here)
-                for flux_val in sim.variables.flux_values:
-                    flux_name = flux_val.flux
-                    kind = "XCH" if flux_val.type == "xch" else "NET"
+                # flux here).  The balance gives net values only.
+                for flux_name, kind, stored in flux_values:
                     fdc = "D" if flux_name in dependent_ids else "F"
-                    value = balanced.get(flux_name, flux_val.value or 0.0)
-                    lines.append(f"\t\t{flux_name}\t{kind}\t{fdc}\t{value}")
+                    value = stored or 0.0
+                    if kind == "NET":
+                        value = balanced.get(flux_name, value)
+                    # A twinned reaction: its first twin takes the type,
+                    # the others follow from the .cnstr equalities
+                    rows = [
+                        (twin, fdc if i == 0 else "D", value * share)
+                        for i, (twin, _, share) in enumerate(
+                            self._twins.get(flux_name, [(flux_name, None, 1.0)])
+                        )
+                    ]
+                    for name, row_type, row_value in rows:
+                        lines.append(
+                            f"\t\t{name}\t{kind}\t{row_type}\t{row_value}"
+                        )
 
                 # Drain-reaction entries (always D, value from balanced solve)
                 for sink_id in sink_ids_:
