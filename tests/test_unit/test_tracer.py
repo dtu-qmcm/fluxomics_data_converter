@@ -98,3 +98,54 @@ class TestTracers:
     def test_with_id(self):
         t = Tracers(id="tracer1", metabolite="glc")
         assert t.id == "tracer1"
+
+
+class TestIsotopomerFractions:
+    """The input mixture a tracer stands for, as 13CFLUX computes it."""
+
+    def test_without_purity_the_label_is_ideal(self):
+        t = Tracers(
+            metabolite="Glc",
+            labels=[LabelComposition(labeled_pattern="100000", fraction=1.0)],
+        )
+        assert t.isotopomer_fractions() == {"100000": 1.0}
+
+    def test_purity_adds_natural_abundance_like_13cflux(self):
+        # Values printed by x3cflux 3.1.2 for EC.fml's Gluc_pre / Gluc_ext
+        pre = Tracers(
+            metabolite="Gluc_pre",
+            labels=[
+                LabelComposition(
+                    labeled_pattern="000000", fraction=1.0, purity=1.0
+                )
+            ],
+        ).isotopomer_fractions()
+        assert pre["000000"] == pytest.approx(0.9383462377134008)
+        assert pre["100000"] == pytest.approx(0.010005106683386101)
+        assert sum(pre.values()) == pytest.approx(1.0)
+        ext = Tracers(
+            metabolite="Gluc_ext",
+            labels=[
+                LabelComposition(
+                    labeled_pattern="100000", fraction=0.75, purity=1.0
+                ),
+                LabelComposition(
+                    labeled_pattern="111111", fraction=0.25, purity=1.0
+                ),
+            ],
+        ).isotopomer_fractions()
+        assert ext["100000"] == pytest.approx(0.71126350829759)
+        assert ext["110000"] == pytest.approx(0.007583839519469984)
+        assert "000000" not in ext
+
+    def test_purity_below_one_spreads_the_labelled_positions(self):
+        t = Tracers(
+            metabolite="X",
+            labels=[
+                LabelComposition(labeled_pattern="11", fraction=1.0, purity=0.9)
+            ],
+        )
+        f = t.isotopomer_fractions()
+        assert f["11"] == pytest.approx(0.81)
+        assert f["10"] == pytest.approx(0.09)
+        assert f["00"] == pytest.approx(0.01)

@@ -134,8 +134,7 @@ def test_fluxml_writer_round_trip(name, tmp_path):
     """write_fluxml of the hydrated model re-parses to the same problem.
 
     The differences allowed are FluxMLWriter's own behaviour, not losses
-    of the adapter: it adds drain reactions for sink metabolites (EC3 in
-    EC.fml), and it does not write experiment-level <constraints> or
+    of the adapter: it does not write experiment-level <constraints> or
     <poolsizemeasurement> (Syn.fml). A ``purity`` attribute on a label
     switches natural abundance on, so the faithful write passes
     ``natural_abundance=True`` exactly when the source labels carry one
@@ -155,11 +154,9 @@ def test_fluxml_writer_round_trip(name, tmp_path):
     write_fluxml(back, str(out), natural_abundance=natural_abundance)
     again = _quiet(parse_fluxml_file, str(out))
     report = compare(original, again)
-    if name == "EC":
-        assert [(d.kind, d.key) for d in report.differences] == [
-            ("reaction", "EC3_out")
-        ]
-    elif name == "linea":
+    if name in ("EC", "linea"):
+        # EC3 is produced only by reversible reactions, so it is balanced
+        # and gets no drain
         assert report.equivalent, report.summary()
     else:
         assert set(report.counts()) <= {"constraint", "pool_size_measurement"}
@@ -180,20 +177,11 @@ def test_mtf_round_trip(prefix, tmp_path):
     original = _quiet(parse_mtf, str(prefix))
     ds, back = _round_trip(original, tmp_path, prefix.name, prefix)
     report = compare(original, back)
-    if prefix.name == "toy":
-        # The MTF parser drops "X ()" participants, so V17-V19 arrive with
-        # no reactants; NetworkReaction needs one, so they are skipped.
-        assert [(d.kind, d.key) for d in report.differences] == [
-            ("reaction", "V17"),
-            ("reaction", "V18"),
-            ("reaction", "V19"),
-        ]
-        # toy.tvar has 8 columns; the MTF parser reads 6 by position and
-        # gets no variables, so there is no simulation run to publish.
-        assert ds.simulation_runs is None
-    else:
-        assert report.equivalent, report.summary()
-        run = ds.simulation_runs[0]
+    # "Q ()" participants (no label atoms) are kept, so toy's V17-V19
+    # survive; toy.tvar's extra SD/Struct_identif columns are skipped
+    assert report.equivalent, report.summary()
+    run = ds.simulation_runs[0]
+    if prefix.name == "simple_model":
         prefix_option = {o.key: o.value for o in run.solver_options}
         assert prefix_option["--prefix"] == prefix.name
         assert run.software.software_name == "influx_si"

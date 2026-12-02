@@ -22,11 +22,12 @@ class TestMTFParserBasic:
         assert isinstance(model, FluxomicsData)
         assert model.metadata.name == "toy"
 
-        # V1-V19 with V4 split into two variants (V4_1, V4_2) -> 20 reactions.
-        assert len(model.model.reactions) == 20
-        assert len(model.model.metabolites) == 20
+        # V1-V19; the twins V4_1/V4_2 are read as one symmetric V4.
+        assert len(model.model.reactions) == 19
+        # 20 labelled metabolites plus Q, R and BM, which carry no atoms
+        assert len(model.model.metabolites) == 23
         # V17-V19 carry no atom transitions, so they get no atom mapping.
-        assert len(model.model.atom_mappings) == 17
+        assert len(model.model.atom_mappings) == 16
 
     def test_parse_toy_constraints(self):
         """Test parsing toy constraints."""
@@ -34,9 +35,10 @@ class TestMTFParserBasic:
 
         assert model.constraints is not None
         assert model.constraints.net is not None
-        # Two biomass-coupling equalities, V1 fixed, and V4_1-V4_2 symmetry.
-        # The commented '# NET V4 >= 0.2' line must be skipped.
-        assert len(model.constraints.net.formulas) == 4
+        # Two biomass-coupling equalities and V1 fixed; the V4_1 - V4_2
+        # equality only ties the twins of V4 and goes with them.  The
+        # commented '# NET V4 >= 0.2' line must be skipped.
+        assert len(model.constraints.net.formulas) == 3
 
         # The toy model has no exchange (XCH) constraints.
         assert model.constraints.xch is None
@@ -127,16 +129,21 @@ class TestMTFParserConstraints:
         """Test parsing equality constraints."""
         model = parse_mtf(TOY_BASE)
 
-        # Find the V4_1 - V4_2 == 0 symmetry constraint.
-        net_formulas = model.constraints.net.formulas
-        v4_constraint = None
-        for formula in net_formulas:
-            if "V4_1 - V4_2" in formula.expression:
-                v4_constraint = formula
-                break
+        expressions = [f.expression for f in model.constraints.net.formulas]
+        assert "V1 = 1" in expressions
+        assert any("BIOMASS_YIELD" in e and "= 0" in e for e in expressions)
 
-        assert v4_constraint is not None
-        assert "= 0" in v4_constraint.expression
+    def test_symmetric_twins_are_merged(self):
+        """V4_1/V4_2 tied by V4_1 - V4_2 == 0 are one symmetric V4."""
+        model = parse_mtf(TOY_BASE)
+
+        ids = model.model.reactions.ids
+        assert "V4" in ids and "V4_1" not in ids and "V4_2" not in ids
+        v4 = model.model.atom_mappings["V4"]
+        assert len(v4.maps) == 2
+        assert v4.weights == {"V4_1": 0.5, "V4_2": 0.5}
+        expressions = [f.expression for f in model.constraints.net.formulas]
+        assert not any("V4_" in e for e in expressions)
 
     def test_commented_constraints_skipped(self):
         """Commented (#) constraint lines must not be parsed."""
@@ -157,7 +164,7 @@ class TestMTFParserConvenienceFunctions:
         model = parse_mtf(TEST_DATA_DIR / "toy_test" / "toy.netw")
 
         assert isinstance(model, FluxomicsData)
-        assert len(model.model.reactions) == 20
+        assert len(model.model.reactions) == 19
 
     def test_parser_instance(self):
         """Test using MTFParser class directly."""

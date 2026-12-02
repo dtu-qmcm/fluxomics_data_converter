@@ -86,7 +86,7 @@ def test_drains_and_unlabelled_inputs_are_by_design(tmp_path: Path) -> None:
     )
 
 
-def test_real_losses_are_reported(tmp_path: Path) -> None:
+def test_mtf_keeps_purity_as_the_input_mixture(tmp_path: Path) -> None:
     data = parse_fluxml_file(str(SIMPLE_FML))
     ti = write_tool_input(data, "mtf", tmp_path / "simple")
     check = check_tool_input(data, ti)
@@ -98,8 +98,21 @@ def test_real_losses_are_reported(tmp_path: Path) -> None:
         line.startswith("[atom_transition] E_out")
         for line in check.expected_differences
     )
-    # ... but the MTF writer drops the tracer purity, which changes the
-    # problem (natural abundance), so the check must say so
+    # ... and the purity="1.0" labels (natural abundance on the unlabelled
+    # atoms in 13CFLUX) are written out isotopomer by isotopomer
+    assert check.equivalent, check.differences
+    linp = (tmp_path / "simple.linp").read_text().splitlines()
+    assert len(linp) > 1 + len(data.experiments[0].tracers)
+
+
+def test_real_losses_are_reported(tmp_path: Path) -> None:
+    data = parse_fluxml_file(str(SIMPLE_FML))
+    ti = write_tool_input(data, "mtf", tmp_path / "simple")
+    # Someone edits the tracer after the check passed
+    linp = tmp_path / "simple.linp"
+    rows = linp.read_text().splitlines()
+    linp.write_text("\n".join(rows[:2]) + "\n")
+    check = check_tool_input(data, ti)
     assert not check.equivalent
     assert any(line.startswith("[tracer]") for line in check.differences)
 

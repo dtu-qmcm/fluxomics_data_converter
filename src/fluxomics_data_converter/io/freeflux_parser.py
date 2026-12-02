@@ -51,6 +51,14 @@ from ..experiment.tracer import Tracers, LabelComposition
 from ..model.constraint import Constraints, NetConstraints, ConstraintFormula
 
 
+# One compound of a reaction side: optional stoichiometric coefficient written
+# directly before the id, the id, and optional atoms in parentheses, e.g.
+# "0.488Ala", "Suc(abcd,dcba)", "B (abc)"
+_COMPOUND = re.compile(
+    r"^((?:\d+\.?\d*|\.\d+)(?=[^\d.]))?(\S+?)\s*(?:\(([^)]+)\))?$"
+)
+
+
 class FreefluxParser:
     """Parser for Freeflux tabular format files (tsv/csv/xlsx).
 
@@ -330,6 +338,9 @@ class FreefluxParser:
                 products=products,
                 reversibility=reversible,
             )
+            stoichiometry = self._stoichiometry(substrates_str, products_str)
+            if stoichiometry is not None:
+                reaction = reaction.with_stoichiometry(stoichiometry)
             self._reactions[rxn_id] = reaction
 
             # Create atom transition if atoms are specified (skip if
@@ -375,9 +386,8 @@ class FreefluxParser:
             # Match compound with optional atom transition:
             # "Compound(atoms)", "Compound (atoms)", or "123Compound(atoms)"
             # \s* allows optional space before parentheses (Freeflux format)
-            match = re.match(r"^([\d.]*)?(\S+?)\s*(?:\(([^)]+)\))?$", part)
+            match = _COMPOUND.match(part)
             if match:
-                match.group(1) or ""
                 cpd_id = match.group(2)
                 atoms = match.group(3) or ""
 
@@ -391,6 +401,31 @@ class FreefluxParser:
                     compound_atoms.append((cpd_id, atoms))
 
         return compound_ids, compound_atoms
+
+    @staticmethod
+    def _stoichiometry(
+        substrates_str: str, products_str: str
+    ) -> Optional[Dict[str, float]]:
+        """Read the stoichiometric coefficients written before compound ids.
+
+        FreeFlux writes a coefficient directly before the id (``0.488Ala``,
+        ``2ATP``); a compound without one counts once per occurrence.
+
+        Returns:
+            Metabolite id to signed coefficient, or None when every
+            coefficient is 1 (the reactant and product lists say it all).
+        """
+        stoichiometry: Dict[str, float] = defaultdict(float)
+        explicit = False
+        for text, sign in ((substrates_str, -1.0), (products_str, 1.0)):
+            for part in text.split("+"):
+                match = _COMPOUND.match(part.strip())
+                if not match:
+                    continue
+                coefficient = float(match.group(1)) if match.group(1) else 1.0
+                explicit = explicit or coefficient != 1.0
+                stoichiometry[match.group(2)] += sign * coefficient
+        return dict(stoichiometry) if explicit else None
 
     def _create_atom_mapping(
         self,
@@ -931,8 +966,9 @@ class FreefluxParser:
                 positions = ""
 
             # Parse mean and sd values first so we know n_mdv for the expression
-            mean_values = self._parse_comma_values(mean_str)
-            sd_values = self._parse_comma_values(sd_str)
+            mean_values, sd_values = self._mdv_values(
+                filepath, fragment_id, mean_str, sd_str
+            )
 
             # Create group if not exists.
             # Expression format: Metabolite[p1,p2,p3]#M0,1,...,N
@@ -958,7 +994,7 @@ class FreefluxParser:
                 datum = Datum(
                     id=datum_id,
                     value=mean,
-                    stddev=sd if sd else 0.01,
+                    stddev=sd,
                     pos=i,
                 )
                 data.append(datum)
@@ -1048,8 +1084,9 @@ class FreefluxParser:
                 )
 
             # Parse mean and sd values
-            mean_values = self._parse_comma_values(mean_str)
-            sd_values = self._parse_comma_values(sd_str)
+            mean_values, sd_values = self._mdv_values(
+                filepath, fragment_id, mean_str, sd_str
+            )
 
             # Create datum for each MDV component
             for i, (mean, sd) in enumerate(zip(mean_values, sd_values)):
@@ -1057,7 +1094,7 @@ class FreefluxParser:
                 datum = Datum(
                     id=datum_id,
                     value=mean,
-                    stddev=sd if sd else 0.01,
+                    stddev=sd,
                     time=time_float,
                     pos=i,
                 )
@@ -1147,6 +1184,28 @@ class FreefluxParser:
             return None, None
 
         return (FluxMeasurement(net_fluxes=net_fluxes), data)
+
+    def _mdv_values(
+        self, filepath: Path, fragment_id: str, mean_str: str, sd_str: str
+    ) -> Tuple[List[float], List[float]]:
+        """Parse an MDV row's means and their standard deviations.
+
+        Every mean needs its own SD; an SD of 0 is kept as written.
+
+        Returns:
+            The means and the SDs, equally long.
+
+        Raises:
+            ValueError: If the row has a different number of SDs than means.
+        """
+        means = self._parse_comma_values(mean_str)
+        sds = self._parse_comma_values(sd_str)
+        if len(sds) != len(means):
+            raise ValueError(
+                f"{filepath.name}: fragment {fragment_id!r} has "
+                f"{len(means)} mean value(s) but {len(sds)} SD(s)"
+            )
+        return means, sds
 
     def _parse_comma_values(self, value_str: str) -> List[float]:
         """Parse comma-separated values into list of floats.

@@ -25,10 +25,18 @@ via :meth:`with_composition`.  Numerical code that needs the actual isotopomer
 fractions must call :meth:`with_composition` first.
 """
 
-from typing import Optional, List
+from itertools import product
+from typing import Dict, Optional, List
 from pydantic import BaseModel, Field, field_validator, model_validator
 import jax.numpy as jnp
 from ..core.common import TextualOrMath, JAXArray, TimeSeries
+
+
+#: Natural ¹³C abundance 13CFLUX gives the unlabelled positions of an input
+#: whose labels carry ``purity`` (``nc`` in the FluxML library's
+#: InputPool.cc; x3cflux 3.1 reads unlabelled glucose at purity 1 as
+#: 0.98945^6 = 0.9383 ``000000``).
+NATURAL_13C = 0.01055
 
 
 class LabelComposition(BaseModel):
@@ -217,6 +225,40 @@ class Tracers(BaseModel):
 
         # Fallback: no labels, or all labels use expression-only profiles.
         return jnp.array([1.0])
+
+    def isotopomer_fractions(self) -> Dict[str, float]:
+        """Return the isotopomer mixture fed to the network, as 13CFLUX does.
+
+        A label without ``purity`` is the ideal isotopomer.  A label with
+        ``purity`` r is read the way 13CFLUX reads FluxML's ``purity``
+        attribute: each labelled (``1``) position is ¹³C with probability
+        r, and each unlabelled position carries natural ¹³C abundance
+        (:data:`NATURAL_13C`).  So ``000`` at purity 1 is natural-abundance
+        material, not pure ¹²C.  Labels without a numeric ``fraction`` are
+        left out.
+
+        Returns:
+            Isotopomer pattern to fraction, without zero entries.
+        """
+        result: Dict[str, float] = {}
+        for label in self.labels:
+            if label.fraction is None:
+                continue
+            pattern = label.labeled_pattern
+            if label.purity is None:
+                result[pattern] = result.get(pattern, 0.0) + label.fraction
+                continue
+            # Probability that each position is 13C
+            p13 = [label.purity if c == "1" else NATURAL_13C for c in pattern]
+            for heavy in product((True, False), repeat=len(pattern)):
+                weight = label.fraction
+                for is_heavy, p in zip(heavy, p13):
+                    weight *= p if is_heavy else 1.0 - p
+                if weight == 0.0:
+                    continue
+                iso = "".join("1" if h else "0" for h in heavy)
+                result[iso] = result.get(iso, 0.0) + weight
+        return {iso: f for iso, f in result.items() if f != 0.0}
 
     def with_composition(self, composition: jnp.ndarray) -> "Tracers":
         """Create new tracer with specified composition.

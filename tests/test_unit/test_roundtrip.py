@@ -205,11 +205,11 @@ class TestConversionDetails:
         # Parse MTF which has variant reactions (v24_a, v24_b, etc.)
         model = parse_mtf(str(MTF_BENCHMARK))
 
-        # Check variant reactions exist
+        # v24_a/v24_b, tied by NET and XCH equalities in EC.cnstr, are the
+        # two orientations of one reaction with symmetric succinate
         rxn_ids = [r.id for r in model.model.reactions]
-
-        # v24_a and v24_b should be separate reactions in MTF
-        assert "v24_a" in rxn_ids or "v24_b" in rxn_ids
+        assert "v24" in rxn_ids and "v24_a" not in rxn_ids
+        assert len(model.model.atom_mappings["v24"].maps) == 2
 
         # Write to FluxML
         fluxml_path = temp_dir / "variants.fml"

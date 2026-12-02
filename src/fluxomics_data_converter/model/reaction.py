@@ -156,6 +156,31 @@ class Reaction(BaseModel):
             stoichiometry_dict=self.stoichiometry_dict,
         )
 
+    def unlisted_coefficients(self) -> Dict[str, float]:
+        """Return the coefficients the reactant and product lists cannot show.
+
+        The lists count each occurrence once (``2 G3P`` is G3P listed
+        twice).  A ``stoichiometry_dict`` coefficient that differs from that
+        count, such as ``0.488 Ala`` in a biomass reaction, exists only in
+        the dict, so a writer that writes the lists must handle it.
+
+        Returns:
+            Metabolite id to signed coefficient, for every metabolite whose
+            coefficient differs from its count in the lists.
+        """
+        if not self.stoichiometry_dict:
+            return {}
+        counted: Dict[str, float] = {}
+        for met in self.reactants:
+            counted[met] = counted.get(met, 0.0) - 1.0
+        for met in self.products:
+            counted[met] = counted.get(met, 0.0) + 1.0
+        return {
+            met: coefficient
+            for met, coefficient in self.stoichiometry_dict.items()
+            if abs(coefficient - counted.get(met, 0.0)) > 1e-12
+        }
+
     def with_stoichiometry(self, stoichiometry: Dict[str, float]) -> "Reaction":
         """Return a copy of this reaction with an explicit stoichiometry dict.
 

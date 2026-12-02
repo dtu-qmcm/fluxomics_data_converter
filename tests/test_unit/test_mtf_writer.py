@@ -253,3 +253,152 @@ class TestMTFRoundTrip:
         assert set(original.model.reactions.ids) == set(
             converted.model.reactions.ids
         )
+
+
+EC_BENCHMARK = (
+    Path(__file__).parent.parent.parent
+    / "data"
+    / "benchmark"
+    / "FluxML"
+    / "EC.fml"
+)
+
+
+def _one_experiment(data: FluxomicsData, name: str) -> FluxomicsData:
+    return data.model_copy(update={"experiments": [data.get_experiments(name)]})
+
+
+class TestSymmetryAndPurity:
+    """Symmetric reactions become twins; purity becomes the input mixture."""
+
+    def test_ec_round_trip_is_the_same_problem(self, tmp_path):
+        pytest.importorskip("fluxolink")
+        from fluxomics_data_converter.link import (
+            check_tool_input,
+            write_tool_input,
+        )
+
+        reference = _one_experiment(
+            parse_fluxml_file(str(EC_BENCHMARK)), "a_STAT"
+        )
+        base = tmp_path / "EC"
+        ti = write_tool_input(reference, "mtf", base, experiment="a_STAT")
+        netw = base.with_suffix(".netw").read_text().splitlines()
+        twins = [line for line in netw if line.startswith("R24___")]
+        assert len(twins) == 2 and twins[0][9:] != twins[1][9:]
+        cnstr = base.with_suffix(".cnstr").read_text()
+        assert "\t\tNET\tR24___1 - R24___2\t==\t0" in cnstr
+        assert "\t\tXCH\tR24___1 - R24___2\t==\t0" in cnstr
+        assert "EC3_out" not in netw
+
+        back = parse_mtf(str(base))
+        assert len(back.model.atom_mappings["R24"].maps) == 2
+        # Only the by-design efflux sinks differ (bmAla: Ala -> Ala_ext)
+        check = check_tool_input(reference, ti)
+        assert check.equivalent, check.differences
+
+    def test_constraint_and_measurement_on_a_twinned_reaction(self, tmp_path):
+        from fluxomics_data_converter.model.constraint import ConstraintFormula
+
+        source = tmp_path / "src"
+        source.mkdir()
+        for path in MTF_TOY.parent.glob("toy.*"):
+            shutil.copy(path, source / path.name)
+        with open(source / "toy.mflux", "a", encoding="utf-8") as f:
+            f.write("\t\tV4_1\t0.3\t0.02\t\t\n")
+        data = parse_mtf(str(source / "toy"))
+        measured = {
+            d.id: (d.value, d.stddev)
+            for d in data.experiments[0].measurement.data.data
+        }
+        assert measured["V4"] == pytest.approx((0.6, 0.04))
+
+        net = data.constraints.net
+        net = net.model_copy(
+            update={
+                "formulas": net.formulas
+                + [ConstraintFormula(expression="V4 >= 0.2")]
+            }
+        )
+        data = data.model_copy(
+            update={
+                "constraints": data.constraints.model_copy(update={"net": net})
+            }
+        )
+        base = tmp_path / "out"
+        write_mtf(data, str(base), experiment_name="toy")
+        assert "V4_1 + V4_2\t>=\t0.2" in base.with_suffix(".cnstr").read_text()
+        assert "\t\tV4_1\t0.3\t0.02" in base.with_suffix(".mflux").read_text()
+
+        back = parse_mtf(str(base))
+        expressions = [f.expression for f in back.constraints.net.formulas]
+        assert "V4 >= 0.2" in expressions
+        assert not any("V4_" in e for e in expressions)
+
+    def test_impure_tracer_is_written_as_its_mixture(self, tmp_path):
+        from fluxomics_data_converter.experiment.tracer import LabelComposition
+
+        data = parse_fluxml_file(str(SIMPLE_MODEL_FML))
+        exp = data.experiments[0]
+        tracer = exp.tracers[0].model_copy(
+            update={
+                "labels": [
+                    LabelComposition(
+                        labeled_pattern=label.labeled_pattern,
+                        fraction=label.fraction,
+                        purity=0.99,
+                    )
+                    for label in exp.tracers[0].labels
+                ]
+            }
+        )
+        exp = exp.model_copy(update={"tracers": [tracer, *exp.tracers[1:]]})
+        data = data.model_copy(update={"experiments": [exp]})
+        base = tmp_path / "simple"
+        write_mtf(data, str(base))
+        back = parse_mtf(str(base))
+        written = {t.metabolite: t for t in back.experiments[0].tracers}
+        assert written[tracer.metabolite].isotopomer_fractions() == (
+            pytest.approx(tracer.isotopomer_fractions())
+        )
+
+    def test_unlabelled_coefficients_are_written_and_read(self, tmp_path):
+        data = parse_mtf(str(MTF_TOY))
+        rxn = data.model.reactions.get_by_id("V17")  # R () -> Q ()
+        reactions = [
+            rxn.with_stoichiometry({"R": -3.0, "Q": 3.0})
+            if r.id == "V17"
+            else r
+            for r in data.model.reactions
+        ]
+        data = data.model_copy(
+            update={
+                "model": data.model.model_copy(
+                    update={"reactions": type(data.model.reactions)(reactions)}
+                )
+            }
+        )
+        base = tmp_path / "out"
+        write_mtf(data, str(base), experiment_name="toy")
+        assert "V17: 3*R ->> 3*Q" in base.with_suffix(".netw").read_text()
+        back = parse_mtf(str(base))
+        assert back.model.reactions.get_by_id("V17").stoichiometry_dict == {
+            "R": -3.0,
+            "Q": 3.0,
+        }
+
+    def test_labelled_coefficients_are_refused(self, tmp_path):
+        data = parse_mtf(str(MTF_TOY))
+        reactions = [
+            r.with_stoichiometry({"A": -0.5, "B": 1.0}) if r.id == "V1" else r
+            for r in data.model.reactions
+        ]
+        data = data.model_copy(
+            update={
+                "model": data.model.model_copy(
+                    update={"reactions": type(data.model.reactions)(reactions)}
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="V1: -0.5 A"):
+            write_mtf(data, str(tmp_path / "out"), experiment_name="toy")

@@ -565,11 +565,11 @@ parameters: Dict[str, float] = Field(
 
 - **36 failing unit tests** in `tests/test_unit/` — primarily in `test_freeflux_parser.py` (20 failures), `test_roundtrip.py` (6 failures), `test_atom_mapping.py` (6 failures)
 - **Pydantic V1 deprecation** — all models use `class Config: frozen = True` instead of `model_config = ConfigDict(frozen=True)`
-- **Variant reactions with reactant+product symmetry** — fixed for FluxML parser, but FreeFlux comma-separated symmetric notation and MTF symmetric products still only generate single-mapping AtomTransitions
+- **Symmetric reactions in MTF** — written as influx_si twin reactions (`R24___1`, `R24___2`) tied by `.cnstr` equalities and merged back on read; influx_si's inline `(abcd+dcba)` label notation is not read yet
 - **Exchange flux measurements** — `ExchangeFlux` class exists but no parser populates `xch_fluxes`
 - **ErrorModel** — FluxML parser reads error models but does not store them
 - **FreeFlux models lack tracers** — no `labeling_strategy` file to read from; users must add tracers programmatically
-- **Stoichiometric coefficients not parsed** — biomass reactions like `0.488*Ala → biomass` have incorrect stoichiometry
+- **Stoichiometric coefficients** — read from INCA and FreeFlux and written to FreeFlux; FluxML cannot express them and MTF only on unlabelled metabolites, so those writers raise `ValueError` for a biomass reaction like `0.488 Ala + ... → Biomass` instead of writing it with coefficients of 1
 - **No metabolite-level SymmetryDefinition** — symmetry only represented via reaction variants (FluxML-style), not as a property of the metabolite itself (INCA-style)
 
 See [`.agent/analysis.md`](.agent/analysis.md) for the full capability analysis and [`.agent/change_log.md`](.agent/change_log.md) for detailed change history.
